@@ -24,8 +24,10 @@ pub const AUTHORIZATION: &[u8] = b"XDM-AUTHORIZATION-1";
 pub type Key = [u8; 8];
 
 /// A key as X.org's `-cookie` and xdm's `xdm-keys` take it: `0x` and up to
-/// 16 hex digits, or up to 7 characters (after a zero byte). An odd digit
-/// is refused: X.org would drop it, and xdm may read it otherwise.
+/// 16 hex digits, or up to 7 characters (after a zero byte). An odd number
+/// of digits is refused: xdm's HexToBinary fails on one, so xdm finds no
+/// key for the display and refuses it, and X.org's keeps only the pairs
+/// before it. Such a key could never work; better to say so at the start.
 pub fn parse_key(s: &str) -> Result<Key, String> {
     let mut key = [0u8; 8];
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
