@@ -5,8 +5,8 @@
 //! with `RFB `, and a display manager answers an XDMCP Query with Willing.
 //!
 //! Without a port: RDP on 3389, VNC on 5900 to 5909, XDMCP on 177. With one:
-//! all three on that port. Everything is asked at once and given about a second
-//! and a half.
+//! all three on that port. Everything is asked at once and given about three
+//! seconds: emulated machines and old servers answer slowly.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Protocol;
 
-const WAIT: Duration = Duration::from_millis(1500);
+const WAIT: Duration = Duration::from_millis(2500);
 
 /// A protocol the host answered on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,7 +96,7 @@ pub fn detect(address: &str) -> Result<Vec<Found>, String> {
     }
     drop(tx);
 
-    let deadline = Instant::now() + WAIT + Duration::from_millis(500);
+    let deadline = Instant::now() + WAIT + Duration::from_millis(700);
     let mut answers = Vec::new();
     for _ in 0..asked {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -134,23 +134,37 @@ fn open(at: SocketAddr) -> Option<TcpStream> {
     Some(tcp)
 }
 
-/// An X.224 Connection Request; a TPKT back means RDP. First with RDP's
-/// negotiation (asking for TLS and NLA), which a server that insists on NLA
-/// needs, else it hangs up; then without, as RDP 4 sent it, for NT 4.0 TSE
-/// and others that don't know it.
+/// An X.224 Connection Request; a TPKT back means RDP. First as RDP 4 sent it,
+/// without negotiation, which NT 4.0 TSE and most servers answer at once (and
+/// NT 4.0 doesn't answer the other kind at all). A server that insists on NLA
+/// hangs up on that straight away; only then is it asked again, with RDP's
+/// negotiation. One connection at a time, never left hanging: old servers have
+/// few connection slots.
 fn is_rdp(at: SocketAddr) -> bool {
-    const NEGOTIATE: [u8; 19] = [3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0];
     const PLAIN: [u8; 11] = [3, 0, 0, 11, 6, 0xe0, 0, 0, 0, 0, 0];
-    let answers = |request: &[u8]| {
-        let Some(mut tcp) = open(at) else { return None };
+    const NEGOTIATE: [u8; 19] = [3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0];
+    enum Reply {
+        Tpkt,
+        HungUp,
+        Nothing,
+    }
+    fn ask(at: SocketAddr, request: &[u8]) -> Reply {
+        let Some(mut tcp) = open(at) else { return Reply::Nothing };
         let mut reply = [0u8; 4];
-        Some(tcp.write_all(request).is_ok() && tcp.read_exact(&mut reply).is_ok() && reply[0] == 3 && reply[1] == 0)
-    };
-    match answers(&NEGOTIATE) {
-        Some(true) => true,
-        // Nothing listens there: don't ask again.
-        None => false,
-        Some(false) => answers(&PLAIN) == Some(true),
+        if tcp.write_all(request).is_err() {
+            return Reply::HungUp;
+        }
+        match tcp.read_exact(&mut reply) {
+            Ok(()) if reply[0] == 3 && reply[1] == 0 => Reply::Tpkt,
+            Ok(()) => Reply::Nothing,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Reply::Nothing,
+            Err(_) => Reply::HungUp,
+        }
+    }
+    match ask(at, &PLAIN) {
+        Reply::Tpkt => true,
+        Reply::HungUp => matches!(ask(at, &NEGOTIATE), Reply::Tpkt),
+        Reply::Nothing => false,
     }
 }
 
