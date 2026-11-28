@@ -21,6 +21,7 @@ mod channels;
 mod codec;
 mod config;
 mod der;
+pub mod detect;
 mod error;
 mod graphics;
 mod locks;

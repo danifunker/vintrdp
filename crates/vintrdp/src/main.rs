@@ -38,6 +38,25 @@ fn main() {
         print!("{}", vintrdp_core::USAGE);
         return;
     }
+    // What a host answers on, without connecting.
+    if let Some(i) = args.iter().position(|a| a == "--detect") {
+        let Some(address) = args.get(i + 1) else {
+            eprintln!("--detect needs an address");
+            std::process::exit(2);
+        };
+        match vintrdp_core::detect::detect(address) {
+            Ok(found) if found.is_empty() => {
+                eprintln!("{address}: nothing answered on RDP, VNC or XDMCP");
+                std::process::exit(1);
+            }
+            Ok(found) => found.iter().for_each(|f| println!("{}\t{}", f.address, f.label)),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--version") {
         println!("vintrdp {}", launch::VERSION);
         return;

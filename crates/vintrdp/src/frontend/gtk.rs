@@ -955,11 +955,52 @@ impl Manager {
         Some((config, saved.id))
     }
 
-    fn connect(&self) {
-        let Some((config, id)) = self.save() else { return };
-        self.connecting.set(true);
-        self.window.close();
-        start_session(config, Some(id));
+    fn connect(self: &Rc<Self>) {
+        self.detect_then(false, |m| {
+            let Some((config, id)) = m.save() else { return };
+            m.connecting.set(true);
+            m.window.close();
+            start_session(config, Some(id));
+        });
+    }
+
+    /// Find out what the address speaks (see [`launch::Form::detect`]), asking
+    /// when there's more than one, put the answer in the form, then `then`.
+    fn detect_then(self: &Rc<Self>, always: bool, then: impl FnOnce(&Rc<Self>) + 'static) {
+        let mut form = self.fields.read();
+        if always && form.computer.trim().is_empty() {
+            alert(Some(&self.window), "Detect", "Enter a computer name or address first.");
+            return;
+        }
+        let computer = form.computer.clone();
+        match form.detect(always) {
+            launch::Detected::NotNeeded => then(self),
+            launch::Detected::Nothing(why) => alert(Some(&self.window), "Nothing answered", &why),
+            launch::Detected::One => {
+                self.fields.load(&form);
+                then(self);
+            }
+            launch::Detected::Several(found) => {
+                let mut buttons: Vec<&str> = found.iter().map(|f| f.label.as_str()).collect();
+                buttons.push("Cancel");
+                let dialog = gtk::AlertDialog::builder()
+                    .modal(true)
+                    .message(launch::CHOOSE_TITLE)
+                    .detail(launch::choose_message(&computer))
+                    .buttons(buttons.as_slice())
+                    .default_button(0)
+                    .cancel_button(found.len() as i32)
+                    .build();
+                let this = self.clone();
+                dialog.choose(Some(&self.window), None::<&gio::Cancellable>, move |answer| {
+                    let Ok(i) = answer else { return };
+                    let Some(chosen) = found.get(i as usize) else { return };
+                    form.apply_found(chosen);
+                    this.fields.load(&form);
+                    then(&this);
+                });
+            }
+        }
     }
 
     fn delete(self: &Rc<Self>) {
@@ -1056,6 +1097,11 @@ fn show_manager() {
     fields.x11_font_path.set_placeholder_text(Some(launch::X11_FONT_PATH_HINT));
     fields.share.set_placeholder_text(Some("No folder selected"));
     fields.ports.set_placeholder_text(Some(launch::PORTS_HINT));
+    let detect = gtk::Button::with_label("Detect");
+    let computer_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    fields.computer.set_hexpand(true);
+    computer_row.append(&fields.computer);
+    computer_row.append(&detect);
     let choose_folder = gtk::Button::with_label("Choose\u{2026}");
     let share_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     share_row.append(&fields.share);
@@ -1085,7 +1131,7 @@ fn show_manager() {
     options_row.append(&fields.x11_primary);
     let rows: [(&str, &gtk::Widget); 20] = [
         ("Name", fields.name.upcast_ref()),
-        ("Computer", fields.computer.upcast_ref()),
+        ("Computer", computer_row.upcast_ref()),
         ("User name", fields.user.upcast_ref()),
         ("Password", fields.password.upcast_ref()),
         ("", fields.save_password.upcast_ref()),
@@ -1186,6 +1232,9 @@ fn show_manager() {
     on!(delete, connect_clicked, m, _ => m.delete());
     on!(save, connect_clicked, m, _ => { m.save(); });
     on!(connect, connect_clicked, m, _ => m.connect());
+    on!(detect, connect_clicked, m, _ => m.detect_then(true, |m| {
+        m.save();
+    }));
     on!(about, connect_clicked, m, _ => show_about(&m.window));
     let m = manager.clone();
     manager.fields.server.connect_selected_notify(move |_| {
