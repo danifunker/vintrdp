@@ -1684,7 +1684,9 @@ impl State {
         let frame = (frame + 1) % c.anim.len();
         self.host.cursor(&c.anim[frame].0.image());
         let delay = Duration::from_millis(c.anim[frame].1.max(1) as u64);
-        self.render.anim = Some((c, frame, next.max(Instant::now() - delay) + delay));
+        // A delay of up to 49 days may reach back before the clock's start.
+        let from = Instant::now().checked_sub(delay).map_or(next, |t| next.max(t));
+        self.render.anim = Some((c, frame, from.checked_add(delay).unwrap_or(from)));
     }
 
     /// Show a cursor: its first frame, if it's animated.
@@ -1695,7 +1697,8 @@ impl State {
         } else {
             self.host.cursor(&c.anim[0].0.image());
             let delay = Duration::from_millis(c.anim[0].1.max(1) as u64);
-            self.render.anim = Some((c.clone(), 0, Instant::now() + delay));
+            let now = Instant::now();
+            self.render.anim = Some((c.clone(), 0, now.checked_add(delay).unwrap_or(now)));
         }
     }
 }

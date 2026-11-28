@@ -267,9 +267,39 @@ fn keyboard_grab_after_pointer_grab_with_the_press_time() {
     assert_eq!(pointer.status, GrabStatus::SUCCESS);
     let keyboard = wm.grab_keyboard(false, w, press.time, GrabMode::ASYNC, GrabMode::ASYNC).unwrap().reply().unwrap();
     assert_eq!(keyboard.status, GrabStatus::SUCCESS);
-    // Each device still refuses a grab older than its own latest.
+    // Each device still refuses a grab older than its own latest (0 would
+    // be CurrentTime).
+    assert!(press.time > 1);
     let older = wm.grab_keyboard(false, w, press.time - 1, GrabMode::ASYNC, GrabMode::ASYNC).unwrap().reply().unwrap();
     assert_eq!(older.status, GrabStatus::INVALID_TIME);
+}
+
+/// An animated cursor's frame delay is the client's: one of 49 days, reaching
+/// back before the server's clock began, doesn't bring the server down.
+#[test]
+fn animated_cursor_with_a_huge_delay() {
+    use x11rb::protocol::render::ConnectionExt as _;
+    use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+    let (server, _) = server();
+    let c = connect(&server);
+    let root = c.setup().roots[0].root;
+    let font = c.generate_id().unwrap();
+    c.open_font(font, b"cursor").unwrap();
+    let mut frames = Vec::new();
+    for (glyph, delay) in [(0u16, 1u32), (2, u32::MAX)] {
+        let id = c.generate_id().unwrap();
+        c.create_glyph_cursor(id, font, font, glyph, glyph + 1, 0, 0, 0, 0xffff, 0xffff, 0xffff).unwrap();
+        frames.push(x11rb::protocol::render::Animcursorelt { cursor: id, delay });
+    }
+    c.render_query_version(0, 11).unwrap().reply().unwrap();
+    let anim = c.generate_id().unwrap();
+    c.render_create_anim_cursor(anim, &frames).unwrap().check().unwrap();
+    c.change_window_attributes(root, &ChangeWindowAttributesAux::new().cursor(anim)).unwrap().check().unwrap();
+    // The first frame's 1 ms passes; the second frame shows.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    c.get_input_focus().unwrap().reply().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    c.get_input_focus().unwrap().reply().unwrap();
 }
 
 /// Save-unders: what a menu covered comes back when it goes, drawing
