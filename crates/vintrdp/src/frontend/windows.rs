@@ -152,6 +152,45 @@ fn ask_dialog(title: &str, message: &str, accept: &str, reject: &str) -> bool {
     unsafe { task_dialog(&config, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut()).is_ok() && pressed == 100 }
 }
 
+/// One button per choice and Cancel: the index chosen, or None. Before Vista
+/// (no TaskDialog), each choice in turn as Yes, with No for the next.
+fn choose_dialog(title: &str, message: &str, choices: &[String]) -> Option<usize> {
+    let Some(task_dialog) = task_dialog() else {
+        let title = wide(title);
+        for (i, c) in choices.iter().enumerate() {
+            let last = i + 1 == choices.len();
+            let text = if last { format!("{message}\n\nUse {c}?") } else { format!("{message}\n\nUse {c}?\n\nNo: the next one, {}", choices[i + 1]) };
+            let text = wide(&text);
+            let buttons = if last { MB_OKCANCEL } else { MB_YESNOCANCEL };
+            // SAFETY: valid NUL-terminated strings.
+            match unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), buttons | MB_ICONQUESTION) } {
+                IDYES | IDOK => return Some(i),
+                IDNO => continue,
+                _ => return None,
+            }
+        }
+        return None;
+    };
+    let (title, message) = (wide(title), wide(message));
+    let texts: Vec<Vec<u16>> = choices.iter().map(|c| wide(c)).collect();
+    let buttons: Vec<TASKDIALOG_BUTTON> = texts.iter().enumerate().map(|(i, t)| TASKDIALOG_BUTTON { nButtonID: 100 + i as i32, pszButtonText: PCWSTR(t.as_ptr()) }).collect();
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        pszWindowTitle: PCWSTR(title.as_ptr()),
+        pszContent: PCWSTR(message.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: 100,
+        dwCommonButtons: TDCBF_CANCEL_BUTTON,
+        ..Default::default()
+    };
+    let mut pressed = 0;
+    // SAFETY: config and the strings it points to outlive the call.
+    let ok = unsafe { task_dialog(&config, &mut pressed, std::ptr::null_mut(), std::ptr::null_mut()).is_ok() };
+    let i = (pressed - 100) as usize;
+    (ok && pressed >= 100 && i < choices.len()).then_some(i)
+}
+
 unsafe extern "system" fn about_callback(_: HWND, msg: TASKDIALOG_NOTIFICATIONS, _: WPARAM, lparam: LPARAM, _: isize) -> HRESULT {
     if msg == TDN_HYPERLINK_CLICKED {
         ShellExecuteW(None, w!("open"), PCWSTR(lparam.0 as *const u16), None, None, SW_SHOWNORMAL);
@@ -1333,6 +1372,7 @@ const ID_IMPORT: u16 = 18;
 const ID_LICENCE_CHOOSE: u16 = 19;
 const ID_LICENCE_GLOBAL: u16 = 20;
 const ID_LICENCES: u16 = 21;
+const ID_DETECT: u16 = 22;
 
 const SS_RIGHT: u32 = 2;
 const TBM_GETPOS: u32 = WM_USER;
@@ -1541,7 +1581,8 @@ unsafe fn show_manager() {
     let printer_label = label("Printer", 14);
     let ports_label = label("Ports", 15);
     let name = child(w!("EDIT"), "", edit_style, edge, 0, fx, row(0), fw, 24);
-    let computer = child(w!("EDIT"), "", edit_style, edge, 0, fx, row(1), fw, 24);
+    let computer = child(w!("EDIT"), "", edit_style, edge, 0, fx, row(1), fw - 86, 24);
+    child(w!("BUTTON"), "Detect", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), plain, ID_DETECT, fx + fw - 80, row(1), 80, 26);
     let user = child(w!("EDIT"), "", edit_style, edge, 0, fx, row(2), fw, 24);
     let password = child(w!("EDIT"), "", edit_style | WINDOW_STYLE(ES_PASSWORD as u32), edge, 0, fx, row(3), fw, 24);
     let save_password = child(w!("BUTTON"), "Save password", WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), plain, 0, fx, row(4), fw, 22);
@@ -2074,13 +2115,34 @@ unsafe fn place_children() {
     let row_of = |y: i32| ((y - 20).max(0) / 34) as usize;
     let in_form = |x: i32, y: i32| x >= LEFT_W + 30 && y < LOGICAL_H - 46 && row_of(y) < ROWS;
     let visible = |c: HWND| GetWindowLongPtrW(c, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+    // The labels' column; a row counts as used by its fields only.
+    let is_label = |x: i32| x == LEFT_W + 30;
     let mut used = [false; ROWS];
     for &(c, x, y, _, _) in &children {
-        if in_form(x, y) && visible(c) {
+        if in_form(x, y) && !is_label(x) && visible(c) {
             used[row_of(y)] = true;
         }
     }
+    // A label left alone on its row ("Options" when only Encryption shows below
+    // it) goes down to the next used row that has no label of its own.
+    let mut labelled = [false; ROWS];
+    for &(c, x, y, _, _) in &children {
+        if in_form(x, y) && is_label(x) && visible(c) && used[row_of(y)] {
+            labelled[row_of(y)] = true;
+        }
+    }
+    let mut moved = Vec::new();
+    for &(c, x, y, _, _) in &children {
+        let r = row_of(y);
+        if in_form(x, y) && is_label(x) && visible(c) && !used[r] {
+            if let Some(to) = (r + 1..ROWS).find(|&t| used[t] && !labelled[t]) {
+                labelled[to] = true;
+                moved.push((c, (to - r) as i32 * 34));
+            }
+        }
+    }
     for (c, x, y, w, h) in children {
+        let y = y + moved.iter().find(|(m, _)| *m == c).map_or(0, |(_, d)| *d);
         let y = if in_form(x, y) { y - 34 * used[..row_of(y)].iter().filter(|u| !**u).count() as i32 } else { y };
         let _ = SetWindowPos(c, None, x * dpi / 96, y * dpi / 96, w * dpi / 96, h * dpi / 96, SWP_NOZORDER | SWP_NOACTIVATE);
     }
@@ -2198,7 +2260,41 @@ fn save() -> Option<(Config, String)> {
     Some((config, saved.id))
 }
 
+/// Find out what the address speaks (see [`launch::Form::detect`]), asking
+/// when there's more than one, and put the answer in the form. False to stop.
+fn detect_into_form(always: bool) -> bool {
+    let mut form = read_form();
+    if always && form.computer.trim().is_empty() {
+        alert("Detect", "Enter a computer name or address first.");
+        return false;
+    }
+    let computer = form.computer.clone();
+    // SAFETY: on the UI thread; the probes take up to two seconds.
+    let wait = unsafe { SetCursor(LoadCursorW(None, IDC_WAIT).ok()) };
+    let detected = form.detect(always);
+    // SAFETY: as above.
+    unsafe { SetCursor(Some(wait)) };
+    match detected {
+        launch::Detected::NotNeeded => return true,
+        launch::Detected::Nothing(why) => {
+            alert("Nothing answered", &why);
+            return false;
+        }
+        launch::Detected::One => {}
+        launch::Detected::Several(found) => {
+            let labels: Vec<String> = found.iter().map(|f| f.label.clone()).collect();
+            let Some(i) = choose_dialog(launch::CHOOSE_TITLE, &launch::choose_message(&computer), &labels) else { return false };
+            form.apply_found(&found[i]);
+        }
+    }
+    load_form(&form);
+    true
+}
+
 fn connect() {
+    if !detect_into_form(false) {
+        return;
+    }
     let Some((config, id)) = save() else { return };
     let hwnd = with_mgr(|m| {
         m.connecting = true;
@@ -2314,6 +2410,11 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let (id, code) = ((wparam.0 & 0xffff) as u16, ((wparam.0 >> 16) & 0xffff) as u32);
             match (id, code) {
                 (ID_CONNECT, _) => connect(),
+                (ID_DETECT, _) => {
+                    if detect_into_form(true) {
+                        save();
+                    }
+                }
                 (ID_SAVE, _) => {
                     save();
                 }

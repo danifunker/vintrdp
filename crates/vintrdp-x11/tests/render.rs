@@ -275,6 +275,12 @@ fn scene(c: &RustConnection, root: Window, d: Drawable, depth: u8, dst: render::
     c.render_triangles(PictOp::OVER, red, dst, f.a8, 0, 0, &[tri((70.0, 192.5), (90.3, 230.0), (66.6, 221.0)), tri((80.0, 194.0), (95.0, 196.0), (88.0, 211.0))]).unwrap();
     c.render_tri_strip(PictOp::OVER, src, dst, f.a1, 0, 0, &[pf(96.0, 192.0), pf(100.0, 234.0), pf(110.5, 195.0), pf(112.0, 230.5), pf(124.0, 198.0)]).unwrap();
     c.render_tri_fan(PictOp::XOR, red, dst, x11rb::NONE, 0, 0, &[pf(110.0, 215.0), pf(100.0, 205.0), pf(120.0, 203.0), pf(126.0, 222.0), pf(104.0, 233.0)]).unwrap();
+    // Mask formats with colour: fbShapes masks with their alpha bits (a8
+    // for none).
+    c.render_trapezoids(PictOp::OVER, red, dst, f.argb, 0, 0, &traps).unwrap();
+    c.render_triangles(PictOp::OVER, red, dst, f.rgb24, 0, 0, &[tri((70.0, 192.5), (120.3, 230.0), (66.6, 221.0))]).unwrap();
+    // FillRectangles keeps 16 bits a channel (CreateSolidPicture).
+    c.render_fill_rectangles(PictOp::ADD, dst, color(0x40ff, 0x2080, 0x107f, 0x60c0), &[Rectangle { x: 230, y: 160, width: 20, height: 8 }]).unwrap();
     // AddTraps into an alpha picture, then through it.
     let (_a, alpha) = picture(c, root, 8, f.a8, 30, 20, |_, _| 0);
     c.render_add_traps(alpha, 2, -1, &[render::Trap { top: render::Spanfix { l: fixed(1.5), r: fixed(20.25), y: fixed(1.2) }, bot: render::Spanfix { l: fixed(6.0), r: fixed(26.0), y: fixed(18.9) } }]).unwrap();
@@ -415,9 +421,18 @@ fn run(c: &RustConnection) -> Vec<(&'static str, Vec<u32>)> {
     c.render_composite(PictOp::OVER, p, x11rb::NONE, pp, 140, 50, 0, 0, 0, 0, 64, 48).unwrap();
     c.render_change_picture(p, &render::ChangePictureAux::new().subwindowmode(SubwindowMode::INCLUDE_INFERIORS)).unwrap();
     c.render_fill_rectangles(PictOp::OVER, p, color(0x8000, 0x8000, 0x8000, 0x8000), &[Rectangle { x: 140, y: 50, width: 40, height: 30 }]).unwrap();
+    // FillRectangles on a picture with an alpha map: the map is filled
+    // through the picture's clip, at the map's own clip origin.
+    let (apm, ap) = picture(c, root, 8, f.a8, 40, 30, |_, _| 0);
+    let (_dpm, dp) = picture(c, root, 32, f.argb, 40, 30, |_, _| 0);
+    c.render_change_picture(ap, &render::ChangePictureAux::new().clipxorigin(7).clipyorigin(3)).unwrap();
+    c.render_change_picture(dp, &render::ChangePictureAux::new().alphamap(ap).alphaxorigin(2).alphayorigin(1)).unwrap();
+    c.render_set_picture_clip_rectangles(dp, 1, 2, &[Rectangle { x: 3, y: 4, width: 20, height: 12 }]).unwrap();
+    c.render_fill_rectangles(PictOp::SRC, dp, color(0x8000, 0x4000, 0x2000, 0xc000), &[Rectangle { x: 0, y: 0, width: 40, height: 30 }]).unwrap();
     no_errors(c, "scene");
     out.push(("window", image(c, win, 24, W, H)));
     out.push(("from-window", image(c, pm, 32, 64, 48)));
+    out.push(("alpha-map-fill", image(c, apm, 8, 40, 30)));
     out
 }
 
@@ -428,13 +443,31 @@ fn render_matches_xvfb() {
     let want = run(&xc);
     let got = run(&oc);
     for ((name, w), (_, g)) in want.iter().zip(&got) {
-        let width = if *name == "from-window" { 64 } else { W as usize };
+        let width = match *name {
+            "from-window" => 64,
+            "alpha-map-fill" => 40,
+            _ => W as usize,
+        };
         compare(name, w, g, width);
     }
 }
 
 /// On an 8-bit PseudoColor screen: pictures of the indexed format, the
 /// colour cube RENDER allocated.
+/// A convolution filter of any size is taken, as X.org takes it, and
+/// drawing with it doesn't overflow.
+#[test]
+fn huge_convolution_filters() {
+    let (_server, c) = ours(Default::default());
+    let f = formats(&c);
+    let root = c.setup().roots[0].root;
+    let (_s, src) = picture(&c, root, 32, f.argb, 4, 4, |x, y| argb(x, y, 1));
+    let (_d, dst) = picture(&c, root, 32, f.argb, 16, 16, |_, _| 0);
+    c.render_set_picture_filter(src, b"convolution", &[i32::MIN, 1 << 16, fixed(1.0)]).unwrap();
+    c.render_composite(PictOp::OVER, src, x11rb::NONE, dst, -2, -2, 0, 0, 0, 0, 16, 16).unwrap();
+    no_errors(&c, "huge filter");
+}
+
 #[test]
 fn render_pseudocolor_matches_xvfb() {
     let Some((_x, xc)) = xvfb(1, 8) else { return };
@@ -454,6 +487,29 @@ fn render_pseudocolor_matches_xvfb() {
         image(c, pm, 8, W, H)
     };
     compare("pseudocolor8", &run8(&xc), &run8(&oc), W as usize);
+}
+
+/// A colour AllocColor gives a new cell is that pixel's colour in the
+/// indexed format, as StoreColors makes it (X.org's FindColor stores the
+/// cell). Not against Xvfb: its vfbStoreColors replaces RENDER's wrapper,
+/// so there neither updates the format.
+#[test]
+fn render_pseudocolor_alloc_color() {
+    let (_server, c) = ours(vintrdp_x11::RootVisual::PseudoColor8);
+    let f = formats(&c);
+    let s = &c.setup().roots[0];
+    let (root, vis, cmap) = (s.root, s.root_visual, s.default_colormap);
+    let fl = c.render_query_pict_formats().unwrap().reply().unwrap();
+    let fmt = fl.screens[0].depths.iter().flat_map(|d| &d.visuals).find(|v| v.visual == vis).unwrap().format;
+    let a = c.alloc_color(cmap, 0x1234, 0x9876, 0xcdef).unwrap().reply().unwrap();
+    let cells = c.alloc_color_cells(false, cmap, 1, 0).unwrap().reply().unwrap();
+    c.store_colors(cmap, &[Coloritem { pixel: cells.pixels[0], red: 0x4444, green: 0x5555, blue: 0x6666, flags: ColorFlag::RED | ColorFlag::GREEN | ColorFlag::BLUE }]).unwrap();
+    let (_p, src) = picture(&c, root, 8, fmt, 2, 1, |x, _| [a.pixel, cells.pixels[0]][x as usize]);
+    let (pm, dst) = picture(&c, root, 32, f.argb, 2, 1, |_, _| 0);
+    c.render_composite(PictOp::SRC, src, x11rb::NONE, dst, 0, 0, 0, 0, 0, 0, 2, 1).unwrap();
+    no_errors(&c, "alloc");
+    let want = 0xff00_0000 | (a.red as u32 >> 8) << 16 | (a.green as u32 >> 8) << 8 | a.blue as u32 >> 8;
+    assert_eq!(image(&c, pm, 32, 2, 1), [want, 0xff44_5566]);
 }
 
 /// The formats, filters, index values and errors clients see.

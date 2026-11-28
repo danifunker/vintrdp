@@ -1256,6 +1256,8 @@ impl State {
                     }
                 }
                 Some(mf) => {
+                    // fbShapes: an alpha format of the mask's alpha bits,
+                    // whatever its type (so pixman's check never fails).
                     let f = match mf.a() {
                         1 => Format::A1,
                         4 => Format::new(4, pixman::TYPE_A, 4, 0, 0, 0),
@@ -1345,7 +1347,8 @@ impl State {
     }
 
     /// miColorRects: PolyFillRectangle with the colour's pixel, the
-    /// picture's subwindow mode and the clip of `clip_pict`.
+    /// picture's subwindow mode and the clip of `clip_pict`, at `dst`'s
+    /// clip origin (an alpha map's own, as X.org has it).
     fn color_rects(&mut self, dst: &PicRef, clip_pict: &PicRef, c: [u16; 4], rects: &[(i32, i32, i32, i32)], xoff: i32, yoff: i32) {
         let p = dst.borrow();
         let Some(f) = p.format else { return };
@@ -1375,7 +1378,7 @@ impl State {
             let cp = clip_pict.borrow();
             if cp.clip.is_some() {
                 gc.clip = cp.clip.clone();
-                (gc.clip_x, gc.clip_y) = ((cp.clip_origin.0 - xoff) as i16, (cp.clip_origin.1 - yoff) as i16);
+                (gc.clip_x, gc.clip_y) = ((p.clip_origin.0 - xoff) as i16, (p.clip_origin.1 - yoff) as i16);
             }
         }
         drop(p);
@@ -1684,7 +1687,9 @@ impl State {
         let frame = (frame + 1) % c.anim.len();
         self.host.cursor(&c.anim[frame].0.image());
         let delay = Duration::from_millis(c.anim[frame].1.max(1) as u64);
-        self.render.anim = Some((c, frame, next.max(Instant::now() - delay) + delay));
+        // A delay of up to 49 days may reach back before the clock's start.
+        let from = Instant::now().checked_sub(delay).map_or(next, |t| next.max(t));
+        self.render.anim = Some((c, frame, from.checked_add(delay).unwrap_or(from)));
     }
 
     /// Show a cursor: its first frame, if it's animated.
@@ -1695,7 +1700,8 @@ impl State {
         } else {
             self.host.cursor(&c.anim[0].0.image());
             let delay = Duration::from_millis(c.anim[0].1.max(1) as u64);
-            self.render.anim = Some((c.clone(), 0, Instant::now() + delay));
+            let now = Instant::now();
+            self.render.anim = Some((c.clone(), 0, now.checked_add(delay).unwrap_or(now)));
         }
     }
 }

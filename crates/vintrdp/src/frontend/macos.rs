@@ -880,6 +880,19 @@ fn alert(mtm: MainThreadMarker, title: &str, message: &str) {
     a.runModal();
 }
 
+/// One button per choice, then Cancel: the index chosen, or None.
+fn choose(mtm: MainThreadMarker, title: &str, message: &str, choices: &[String]) -> Option<usize> {
+    let a = NSAlert::new(mtm);
+    a.setMessageText(&NSString::from_str(title));
+    a.setInformativeText(&NSString::from_str(message));
+    for c in choices {
+        a.addButtonWithTitle(&NSString::from_str(c));
+    }
+    a.addButtonWithTitle(ns_string!("Cancel"));
+    let i = (a.runModal() - NSAlertFirstButtonReturn) as usize;
+    (i < choices.len()).then_some(i)
+}
+
 // ---------------------------------------------------------------------------
 // Connection manager: saved connections on the left (tiles or a list),
 // details on the right.
@@ -1018,6 +1031,12 @@ impl Fields {
         // SAFETY: the owner lives until exit and implements chooseFolder:.
         let choose = unsafe { NSButton::buttonWithTitle_target_action(ns_string!("Choose\u{2026}"), Some(owner), Some(sel!(chooseFolder:)), mtm) };
         f.share.widthAnchor().constraintEqualToConstant(170.0).setActive(true);
+        // SAFETY: the owner lives until exit and implements detect:.
+        let detect = unsafe { NSButton::buttonWithTitle_target_action(ns_string!("Detect"), Some(owner), Some(sel!(detect:)), mtm) };
+        f.computer.widthAnchor().constraintEqualToConstant(190.0).setActive(true);
+        let computer_cells: [&NSView; 2] = [&f.computer, &detect];
+        let computer_row = NSStackView::stackViewWithViews(&NSArray::from_slice(&computer_cells), mtm);
+        computer_row.setSpacing(6.0);
         let share_cells: [&NSView; 2] = [&f.share, &choose];
         let share_row = NSStackView::stackViewWithViews(&NSArray::from_slice(&share_cells), mtm);
         share_row.setSpacing(6.0);
@@ -1068,7 +1087,7 @@ impl Fields {
         // Row order: see the ROW_ constants.
         let labels = ["Name", "", "User name", "Password", "", "Domain", "Size", "", "Server", "Display", "Visual", "Allow hosts", "Font path", "Colours", "Picture", "Options", "", "Folder", "Printer", "Ports", "License"].map(label);
         let cells: [&NSView; 21] = [
-            &f.name, &f.computer, &f.user, &f.password, &f.save_password, &f.domain, &f.size_slider, &size_row, &f.server,
+            &f.name, &computer_row, &f.user, &f.password, &f.save_password, &f.domain, &f.size_slider, &size_row, &f.server,
             &f.x11_display, &f.x11_visual, &f.x11_allow, &f.x11_font_path,
             &f.depth, &f.picture, &options_row, &options_row2, &share_row, &f.printer, &f.ports, &licence_row,
         ];
@@ -1355,6 +1374,13 @@ define_class!(
             self.do_connect();
         }
 
+        #[unsafe(method(detect:))]
+        fn detect(&self, _sender: Option<&AnyObject>) {
+            if self.detect_into_form(true) {
+                self.do_save();
+            }
+        }
+
         #[unsafe(method(save:))]
         fn save(&self, _sender: Option<&AnyObject>) {
             self.do_save();
@@ -1599,7 +1625,37 @@ impl Manager {
         Some((config, saved.id))
     }
 
+    /// Find out what the address speaks (see [`launch::Form::detect`]), asking
+    /// when there's more than one, and put the answer in the form. False to stop.
+    fn detect_into_form(&self, always: bool) -> bool {
+        let mtm = self.mtm();
+        let mut form = self.fields().read();
+        if always && form.computer.trim().is_empty() {
+            alert(mtm, "Detect", "Enter a computer name or address first.");
+            return false;
+        }
+        let computer = form.computer.clone();
+        match form.detect(always) {
+            launch::Detected::NotNeeded => return true,
+            launch::Detected::Nothing(why) => {
+                alert(mtm, "Nothing answered", &why);
+                return false;
+            }
+            launch::Detected::One => {}
+            launch::Detected::Several(found) => {
+                let labels: Vec<String> = found.iter().map(|f| f.label.clone()).collect();
+                let Some(i) = choose(mtm, launch::CHOOSE_TITLE, &launch::choose_message(&computer), &labels) else { return false };
+                form.apply_found(&found[i]);
+            }
+        }
+        self.fields().load(&form);
+        true
+    }
+
     fn do_connect(&self) {
+        if !self.detect_into_form(false) {
+            return;
+        }
         let Some((config, id)) = self.do_save() else { return };
         self.ivars().connecting.set(true);
         self.window().close();

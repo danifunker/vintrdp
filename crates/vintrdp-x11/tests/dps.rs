@@ -451,14 +451,102 @@ fn reset_and_interrupt() {
     let out = s.output_until(cx, ";");
     assert!(out.contains("interrupt") && out.ends_with("42;"), "{out:?}");
     // A loop that never paints: started again after three seconds, with
-    // interrupt raised there, and the VM gone.
-    s.give(cx, "{ } loop\n");
+    // interrupt raised there, and the VM gone; the view clip and drawing
+    // function with it.
+    s.give(cx, "0 0 2 2 rectviewclip 5 setXdrawingfunction { } loop\n");
     std::thread::sleep(Duration::from_millis(300));
     interrupt(&mut s);
     s.give(cx, "/keep where { pop (kept) } { (lost) } ifelse print (;) print flush\n");
     let out = s.output_until(cx, ";");
     assert!(out.contains("interrupt") && out.ends_with("lost;"), "{out:?}");
+    s.give(cx, "1 0 0 setrgbcolor 0 0 20 20 rectfill (;) print flush\n");
+    s.output_until(cx, ";");
+    let px = s.pixels(pix, 20, 20);
+    assert_eq!(u32::from_le_bytes(px[(5 * 20 + 15) * 4..][..4].try_into().unwrap()) & 0xff_ffff, 0xff_0000);
     let _ = s.first_error;
+}
+
+/// An interrupt in wait is raised with the lock taken back, so monitor
+/// gives it up; one a busy context hasn't seen when it then waits is
+/// raised at once, the context keeping its VM.
+#[test]
+fn interrupts_while_waiting() {
+    let Some(mut s) = Session::new() else { return };
+    let (pix, gc) = s.pixmap(24, 20, 20);
+    let cx = s.context(pix, gc, 20, 0, TRUECOLOR);
+    let interrupt = |s: &mut Session| {
+        let m = s.major;
+        s.x.request(m, 8, &[&u32s(&[cx])[..], &[1, 0, 0, 0]].concat());
+    };
+    s.give(cx, "/keep 42 def /l lock def /c condition def l { l c wait } monitor\n");
+    std::thread::sleep(Duration::from_millis(300));
+    interrupt(&mut s);
+    s.give(cx, "l { (got) print } monitor (;) print flush\n");
+    let out = s.output_until(cx, ";");
+    assert!(out.contains("interrupt") && !out.contains("invalidcontext") && out.ends_with("got;"), "{out:?}");
+    s.give(cx, "0 1 100000000 { pop } for l { l c wait } monitor\n");
+    std::thread::sleep(Duration::from_millis(200));
+    interrupt(&mut s);
+    s.give(cx, "keep =string cvs print (;) print flush\n");
+    let out = s.output_until(cx, ";");
+    assert!(out.contains("interrupt") && out.ends_with("42;"), "{out:?}");
+}
+
+/// A context killed while it joins a child: the child may be joined by
+/// another.
+#[test]
+fn killed_while_joining() {
+    let Some(mut s) = Session::new() else { return };
+    let (pix, gc) = s.pixmap(24, 20, 20);
+    let cx = s.context(pix, gc, 20, 0, TRUECOLOR);
+    s.give(cx, "mark { 0 1 150000000 { pop } for (late) } fork dup =string cvs print (;) print flush join\n");
+    let k = s.output_until(cx, ";").trim_end_matches(';').to_string();
+    let m = s.major;
+    s.x.request(m, 8, &[&u32s(&[cx])[..], &[0, 0, 0, 0]].concat());
+    let cx2 = s.context(pix, gc, 20, 0, TRUECOLOR);
+    s.give(cx2, &format!("{k} {{ join }} stopped {{ $error /errorname get =string cvs print }} {{ exch pop print }} ifelse (;) print flush\n"));
+    assert_eq!(s.output_until(cx2, ";"), "late;");
+}
+
+/// PSSetStatusMask on another XID for a context; DPS XIDs taken, as the
+/// core's are.
+#[test]
+fn aliases_and_ids() {
+    let Some(mut s) = Session::new() else { return };
+    let (pix, gc) = s.pixmap(24, 20, 20);
+    let cx = s.context(pix, gc, 20, 0, TRUECOLOR);
+    let m = s.major;
+    let seq = s.x.request(m, 11, &u32s(&[cx]));
+    let cpsid = u32::from_le_bytes(s.x.answer(seq)[8..12].try_into().unwrap());
+    let alias = s.id();
+    let seq = s.x.request(m, 9, &u32s(&[cpsid, alias]));
+    s.x.answer(seq);
+    // Running and needing input.
+    s.x.request(m, 12, &u32s(&[alias, 0b11, 0, 0]));
+    s.give(cx, "(s) print flush\n");
+    let ev = s.first_event + 1;
+    s.x.events_until(|e| e.iter().any(|e| e[0] & 0x7f == ev && e[1] == 1) && e.iter().any(|e| e[0] & 0x7f == ev && e[1] == 2));
+    // A space's XID and a context's: BadIDChoice for a pixmap.
+    let sx = s.id();
+    s.x.request(m, 3, &u32s(&[sx]));
+    for id in [sx, cx, alias] {
+        let mut p = u32s(&[id, 0x100]);
+        p.extend_from_slice(&[1, 0, 1, 0]);
+        let seq = s.x.request(53, 24, &p);
+        let r = s.x.answer(seq);
+        assert_eq!((r[0], r[1], u32::from_le_bytes(r[4..8].try_into().unwrap())), (0, 14, id));
+    }
+    // Nor are they free to XC-MISC's GetXIDList.
+    let name = b"XC-MISC";
+    let mut q = (name.len() as u16).to_le_bytes().to_vec();
+    q.extend_from_slice(&[0, 0]);
+    q.extend_from_slice(name);
+    let seq = s.x.request(98, 0, &q);
+    let xc = s.x.answer(seq)[9];
+    let seq = s.x.request(xc, 2, &u32s(&[32]));
+    let r = s.x.answer(seq);
+    let free: Vec<u32> = r[32..].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    assert!(free.len() == 32 && ![sx, cx, alias].iter().any(|id| free.contains(id)), "{free:x?}");
 }
 
 #[test]

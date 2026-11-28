@@ -29,7 +29,8 @@
 %
 % Given with -d and -s: VCPSID, VGC, VDRAWABLE, VX, VY (the device origin
 % in the drawable), VW, VH (its size), VRES (pixels per inch), VDIR (a
-% folder this may read, where vintrdp leaves int<k> for interrupt k).
+% folder this may read, ending in a separator, where vintrdp leaves
+% int<k> for interrupt k).
 
 % The agent's state, in global VM so that a client's save and restore
 % leave it be.
@@ -52,6 +53,7 @@ vintrdp_S begin
   /phase [0 0] def
   /intr 0 def
   /flag () def
+  /polled 0 def
   /depth 0 def
   /vclip null def
 end
@@ -66,7 +68,9 @@ false setglobal
   vintrdp_S /intr 2 index put
   (N ) vintrdp_say vintrdp_int vintrdp_said
   vintrdp_makeflag
-  /interrupt vintrdp_error
+  % Ghostscript's interrupt handler names the command itself: one of ours
+  % would be left on the stack (under monitor's stopped, say).
+  errordict /interrupt get exec
 } bind def
 
 % name vintrdp_error: raise an error, the name its command too (an error
@@ -127,18 +131,22 @@ false setglobal
 /vintrdp_makeflag {
   currentglobal true setglobal
   vintrdp_S /intr get 1 add 12 string cvs
-  VDIR length 4 add 1 index length add string
+  VDIR length 3 add 1 index length add string
   dup 0 VDIR putinterval
-  dup VDIR length (/int) putinterval
-  dup VDIR length 4 add 4 -1 roll putinterval
+  dup VDIR length (int) putinterval
+  dup VDIR length 3 add 4 -1 roll putinterval
   vintrdp_S /flag 3 -1 roll put
   setglobal
 } bind def
 vintrdp_makeflag
+% Looked for at most every 50 ms: a stat for each painting op is slow.
 /vintrdp_poll {
-  vintrdp_S /flag get status {
-    pop pop pop pop vintrdp_S /intr get 1 add vintrdp_interrupted
-  } if
+  realtime dup vintrdp_S /polled get sub abs 50 ge {
+    vintrdp_S /polled 3 -1 roll put
+    vintrdp_S /flag get status {
+      pop pop pop pop vintrdp_S /intr get 1 add vintrdp_interrupted
+    } if
+  } { pop } ifelse
 } bind def
 
 % Painting marks the page as having something to show, and looks for an

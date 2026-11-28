@@ -209,9 +209,10 @@ impl ServerKind {
         }
     }
 
-    /// RDP's own encryption: RDP and VNC; X11 has none to turn on or off.
+    /// The Encryption option: RDP servers only.
     pub fn has_encryption(self) -> bool {
-        self != ServerKind::X11
+        // RDP's own encryption: VNC negotiates its own (VeNCrypt, RSA-AES), X11 has none.
+        !matches!(self, ServerKind::Vnc | ServerKind::X11)
     }
 
     /// The "fall back to RDP 4" option: RDP 5 servers.
@@ -366,7 +367,77 @@ fn has_query_key(query: &str, key: &str) -> bool {
     query.split('&').any(|kv| kv.split('=').next() == Some(key))
 }
 
+/// What detection made of a form's address (see [`Form::detect`]).
+pub enum Detected {
+    /// The address already says what to speak, or the form isn't on Automatic.
+    NotNeeded,
+    /// Nothing answered; the message says so.
+    Nothing(String),
+    /// One answer: the form now has it.
+    One,
+    /// Several: the caller asks which, then [`Form::apply_found`]s it.
+    Several(Vec<vintrdp_core::detect::Found>),
+}
+
+/// The question to ask when a host answers on several protocols.
+pub const CHOOSE_TITLE: &str = "Connect how?";
+
+pub fn choose_message(computer: &str) -> String {
+    format!("{} answers on more than one protocol. Which should this connection use? vintrdp remembers the choice.", computer.trim())
+}
+
 impl Form {
+    /// On Automatic, an address with no scheme is detected before connecting.
+    pub fn wants_detection(&self) -> bool {
+        self.server == ServerKind::Auto && !self.computer.trim().is_empty() && !vintrdp_core::detect::has_scheme(&self.computer)
+    }
+
+    /// Ask the host what it speaks. `always`: the Detect button, which asks
+    /// whatever the form says; otherwise only when [`Form::wants_detection`].
+    pub fn detect(&mut self, always: bool) -> Detected {
+        if !always && !self.wants_detection() {
+            return Detected::NotNeeded;
+        }
+        let address = vintrdp_core::detect::bare_address(&self.computer);
+        let found = match vintrdp_core::detect::detect(&address) {
+            Ok(f) => f,
+            // On Connect, what can't be asked is tried as RDP, as before detection.
+            Err(_) if !always => return Detected::NotNeeded,
+            Err(e) => return Detected::Nothing(e),
+        };
+        match found.len() {
+            // On Connect, nothing answering means RDP as before: a slow or busy
+            // server still gets its connection, and RDP says if it's down.
+            0 if !always => Detected::NotNeeded,
+            0 => Detected::Nothing(format!(
+                "{address} didn't answer on RDP, VNC or XDMCP (RDP on 3389, VNC on 5900 to 5909, XDMCP on 177, or the port given). Choose the kind of server, or give an address such as rdp://host:port."
+            )),
+            1 => {
+                self.apply_found(&found[0]);
+                Detected::One
+            }
+            _ => Detected::Several(found),
+        }
+    }
+
+    /// Take a detected protocol: the address with its scheme and port, and the
+    /// matching kind of server (an RDP server keeps an RDP kind already chosen).
+    pub fn apply_found(&mut self, found: &vintrdp_core::detect::Found) {
+        use vintrdp_core::Protocol;
+        // The address's options (?visual=, &indirect...) stay when the scheme does.
+        let scheme = |a: &str| a.trim().split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+        let options = self.computer.split_once('?').map(|(_, q)| q.to_string()).filter(|_| scheme(&self.computer) == scheme(&found.address));
+        self.computer = match options {
+            Some(q) => format!("{}?{q}", found.address),
+            None => found.address.clone(),
+        };
+        self.server = match found.protocol {
+            Protocol::Vnc => ServerKind::Vnc,
+            Protocol::X11 => ServerKind::X11,
+            Protocol::Rdp if matches!(self.server, ServerKind::Vnc | ServerKind::X11) => ServerKind::Auto,
+            Protocol::Rdp => self.server,
+        };
+    }
     /// The address with the X11 fields added as its options: `:N` (or
     /// `display=N` for xdmcp://), `visual=`, `primary`, `allow=`,
     /// `fontpath=`. What's typed in the address wins over a field.
@@ -1074,6 +1145,28 @@ pub fn settings_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detected_address_keeps_its_options() {
+        use vintrdp_core::detect::Found;
+        let mut f = Form { computer: "xdmcp://aix43:17702?visual=pseudocolor8&indirect".into(), ..Form::default() };
+        f.apply_found(&Found { protocol: vintrdp_core::Protocol::X11, address: "xdmcp://aix43:17702".into(), label: String::new() });
+        assert_eq!(f.computer, "xdmcp://aix43:17702?visual=pseudocolor8&indirect");
+        assert_eq!(f.server, ServerKind::X11);
+        let mut f = Form { computer: "xdmcp://box?visual=pseudocolor8".into(), ..Form::default() };
+        f.apply_found(&Found { protocol: vintrdp_core::Protocol::Rdp, address: "rdp://box:3389".into(), label: String::new() });
+        assert_eq!(f.computer, "rdp://box:3389");
+    }
+
+    #[test]
+    fn bare_addresses() {
+        use vintrdp_core::detect::bare_address;
+        assert_eq!(bare_address("host"), "host");
+        assert_eq!(bare_address("rdp://host:3390"), "host:3390");
+        assert_eq!(bare_address("vnc://host:1"), "host:5901");
+        assert_eq!(bare_address("vnc://host::5905"), "host:5905");
+        assert_eq!(bare_address("xdmcp://aix43:17702?visual=pseudocolor8"), "aix43:17702");
+    }
 
     #[test]
     fn licence_report_lists_sources() {

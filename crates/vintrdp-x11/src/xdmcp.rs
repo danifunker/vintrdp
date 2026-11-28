@@ -307,10 +307,18 @@ impl Client {
         let target = self.manager_address()?;
         loop {
             match self.session(target)? {
-                // Back to the start: a new Query.
-                Next::Again => continue,
+                // Back to the start: a new Query, the old session's keys
+                // no longer letting anyone in.
+                Next::Again => self.forget_session(),
             }
         }
+    }
+
+    fn forget_session(&self) {
+        *self.auth.cookie.lock().unwrap() = None;
+        *self.auth.manager.lock().unwrap() = None;
+        *self.auth.manager_ip.lock().unwrap() = None;
+        *self.auth.xdmauth.lock().unwrap() = None;
     }
 
     /// One session: Query to the end of the session (a reset).

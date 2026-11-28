@@ -166,8 +166,9 @@ fn main() {
                 b.key(sym, Some((sc, false)), true);
                 b.key(sym, Some((sc, false)), false);
                 bench.hit.store(0, Ordering::Release);
-                bench.since_mark.store(0, Ordering::Release);
+                // The time first, then the count: a draw in between can't land "before" it.
                 let sent = bench.start.elapsed().as_micros() as u64;
+                bench.since_mark.store(0, Ordering::Release);
                 sender.send(b).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while bench.hit.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
@@ -177,7 +178,7 @@ fn main() {
                 if hit == 0 {
                     println!("no response");
                 } else {
-                    times.push((hit - sent) as f64 / 1000.0);
+                    times.push(hit.saturating_sub(sent) as f64 / 1000.0);
                 }
             }
             times.sort_by(|a, b| a.partial_cmp(b).unwrap());

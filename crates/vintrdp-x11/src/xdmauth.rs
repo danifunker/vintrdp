@@ -24,7 +24,10 @@ pub const AUTHORIZATION: &[u8] = b"XDM-AUTHORIZATION-1";
 pub type Key = [u8; 8];
 
 /// A key as X.org's `-cookie` and xdm's `xdm-keys` take it: `0x` and up to
-/// 16 hex digits, or up to 7 characters (after a zero byte).
+/// 16 hex digits, or up to 7 characters (after a zero byte). An odd number
+/// of digits is refused: xdm's HexToBinary fails on one, so xdm finds no
+/// key for the display and refuses it, and X.org's keeps only the pairs
+/// before it. Such a key could never work; better to say so at the start.
 pub fn parse_key(s: &str) -> Result<Key, String> {
     let mut key = [0u8; 8];
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -32,11 +35,12 @@ pub fn parse_key(s: &str) -> Result<Key, String> {
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("bad key {s}: 0x and hex digits, or up to 7 characters"));
         }
+        if hex.len() % 2 != 0 {
+            return Err(format!("bad key {s}: an odd number of hex digits"));
+        }
         // As X.org's HexToBinary: digits fill from the first byte.
         for (i, pair) in hex.as_bytes().chunks(2).enumerate() {
-            let digits = std::str::from_utf8(pair).unwrap();
-            let v = u8::from_str_radix(digits, 16).unwrap();
-            key[i] = if pair.len() == 1 { v << 4 } else { v };
+            key[i] = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
         }
     } else {
         if s.is_empty() {
@@ -195,10 +199,12 @@ impl Authorization {
             IpAddr::V4(v4) => Some(v4.octets()),
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map(|v| v.octets()),
         };
-        if let Some(peer) = peer {
+        // As X.org's: only an IPv4 peer (or one mapped to IPv6) is
+        // compared, as the data has room for no other.
+        if let Some(peer) = peer.and_then(v4) {
             let given = &plain[8..12];
-            let from_manager = also.is_some_and(|m| v4(m).is_some() && v4(m) == v4(peer));
-            if v4(peer).is_none_or(|a| a != given) && !from_manager {
+            let from_manager = also.and_then(v4).is_some_and(|m| m == peer);
+            if &peer[..] != given && !from_manager {
                 return Err("Invalid XDM-AUTHORIZATION-1 key (failed address comparison)");
             }
         }
@@ -246,7 +252,8 @@ mod tests {
         assert_eq!(parse_key("toolongkey"), Ok(*b"\0toolong"));
         assert_eq!(parse_key("0x0102030405060708"), Ok([1, 2, 3, 4, 5, 6, 7, 8]));
         assert_eq!(parse_key("0x01020304050607080910"), Ok([1, 2, 3, 4, 5, 6, 7, 8]));
-        assert_eq!(parse_key("0x123"), Ok([0x12, 0x30, 0, 0, 0, 0, 0, 0]));
+        assert!(parse_key("0x123").unwrap_err().contains("odd"));
+        assert_eq!(parse_key("0x1234"), Ok([0x12, 0x34, 0, 0, 0, 0, 0, 0]));
         assert!(parse_key("0xzz").is_err());
         assert!(parse_key("").is_err());
         let mut k = [0, 0, 0, 0, 0, 0, 0xff, 0xff];
@@ -304,6 +311,11 @@ mod tests {
         // comes from the manager's host.
         let nat = client_data(&display.rho, &session, [10, 0, 2, 15], 40002, t);
         assert_eq!(authz.check_at(&nat, Some(ip), Some(ip), t), Ok(()));
+        // A plain IPv6 peer: no address to check either; a mapped one is.
+        let v6 = client_data(&display.rho, &session, [0, 0, 0, 0], 40005, t);
+        assert_eq!(authz.check_at(&v6, Some("2001:db8::1".parse().unwrap()), None, t), Ok(()));
+        let mapped = client_data(&display.rho, &session, [0, 0, 0, 0], 40006, t);
+        assert!(authz.check_at(&mapped, Some("::ffff:192.168.99.153".parse().unwrap()), None, t).unwrap_err().contains("address"));
         // The Unix socket: no address to check.
         let local = client_data(&display.rho, &session, [0xff, 0xff, 0xff, 0xfe], 1, t);
         assert_eq!(authz.check_at(&local, None, None, t), Ok(()));
