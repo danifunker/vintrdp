@@ -1096,7 +1096,7 @@ impl State {
 
     /// A new resource's id: in the client's range, and not in use.
     pub fn new_id(&self, ctx: &Ctx, id: u32) -> Result<u32, XError> {
-        if id >> ID_BITS != ctx.slot || self.resources.contains_key(&id) || self.windows.contains_key(&id) {
+        if id >> ID_BITS != ctx.slot || self.resources.contains_key(&id) || self.windows.contains_key(&id) || self.dps_ids().any(|d| d == id) {
             return Err(XError(BAD_ID_CHOICE, id));
         }
         Ok(id)
@@ -1154,7 +1154,7 @@ impl State {
             return Ok(None);
         }
         let slot = id >> ID_BITS;
-        let known = self.windows.contains_key(&id) || self.resources.contains_key(&id);
+        let known = self.windows.contains_key(&id) || self.resources.contains_key(&id) || self.dps_ids().any(|d| d == id);
         if slot == 0 || !known {
             return Err(XError(BAD_VALUE, id));
         }
@@ -1355,8 +1355,9 @@ impl State {
 
     fn xc_misc(&self, ctx: &Ctx, r: &mut Reader) -> Answer {
         let base = ctx.slot << ID_BITS;
-        let mut used: Vec<u32> = self.resources.keys().chain(self.windows.keys()).filter(|id| *id >> ID_BITS == ctx.slot).map(|id| id & ID_MASK).collect();
+        let mut used: Vec<u32> = self.resources.keys().chain(self.windows.keys()).copied().chain(self.dps_ids()).filter(|id| *id >> ID_BITS == ctx.slot).map(|id| id & ID_MASK).collect();
         used.sort_unstable();
+        used.dedup();
         let mut reply = ctx.reply(0);
         match ctx.data {
             0 => reply.u16(1).u16(1),
