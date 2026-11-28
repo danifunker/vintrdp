@@ -79,7 +79,16 @@ manager.
   connecting. Connections are also saved every time you connect.
 - **Server** says what you're connecting to. The form then only offers what that
   server can do (an NT 4.0 connection won't show sound or a shared folder).
-  **Automatic** offers everything and works out the rest when it connects.
+  **Automatic**, where a new connection starts, finds out: on **Connect**, or
+  when you press **Detect** beside the address, vintrdp asks the host whether
+  it answers RDP (port 3389), VNC (5900 to 5909) or an XDMCP login (177), or
+  all three on the port you typed, so a forwarded port works too. It
+  recognizes each by its reply, not by the port. If one answers, that's what
+  the connection uses; if several do, it asks which. Either way it saves the
+  answer as the address, with its scheme and port (`rdp://host:3389`,
+  `vnc://host::5901`, `xdmcp://host:177`), and the kind of server, so the
+  next connect goes straight there. An address you give with a scheme is used
+  as it is.
 - Passwords are kept in the system's password store: the Keychain on macOS,
   Credential Manager on Windows, and the Secret Service (GNOME Keyring,
   KWallet) on Linux. Untick **Save password** to be asked each time.
@@ -94,7 +103,11 @@ vintrdp also works from the command line, with rdesktop's options:
 vintrdp -u admin myserver          # connect, newest protocol the server takes
 vintrdp -4 -g 800x600 nt4server    # force RDP 4, 800x600
 vintrdp -h                         # every option
+vintrdp --detect myserver          # what it answers on: RDP, VNC or XDMCP
 ```
+
+On the command line an address without a scheme is RDP, as in rdesktop;
+`rdp://host:port`, `vnc://host`, `xdmcp://host` and `x11://` say which.
 
 When the protocol is left on automatic, vintrdp asks for RDP 5. An NT 4.0
 server answers that it only knows RDP 4, so vintrdp waits a few seconds (NT 4.0

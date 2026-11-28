@@ -219,7 +219,7 @@ impl Default for Config {
 }
 
 pub const USAGE: &str = "\
-Usage: vintrdp [options] server[:port]
+Usage: vintrdp [options] server[:port] | rdp://server[:port]
        vintrdp [options] vnc://server[:display | ::port]
        vintrdp [options] x11://[address][:display][?allow=host,...]
                                       be an X server (the first free display
