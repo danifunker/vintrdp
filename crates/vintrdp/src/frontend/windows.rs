@@ -159,7 +159,7 @@ fn choose_dialog(title: &str, message: &str, choices: &[String]) -> Option<usize
         let title = wide(title);
         for (i, c) in choices.iter().enumerate() {
             let last = i + 1 == choices.len();
-            let text = if last { format!("{message}\n\nConnect over {c}?") } else { format!("{message}\n\nConnect over {c}?\n\nNo: the next one, {}", choices[i + 1]) };
+            let text = if last { format!("{message}\n\nUse {c}?") } else { format!("{message}\n\nUse {c}?\n\nNo: the next one, {}", choices[i + 1]) };
             let text = wide(&text);
             let buttons = if last { MB_OKCANCEL } else { MB_YESNOCANCEL };
             // SAFETY: valid NUL-terminated strings.
@@ -2115,13 +2115,34 @@ unsafe fn place_children() {
     let row_of = |y: i32| ((y - 20).max(0) / 34) as usize;
     let in_form = |x: i32, y: i32| x >= LEFT_W + 30 && y < LOGICAL_H - 46 && row_of(y) < ROWS;
     let visible = |c: HWND| GetWindowLongPtrW(c, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+    // The labels' column; a row counts as used by its fields only.
+    let is_label = |x: i32| x == LEFT_W + 30;
     let mut used = [false; ROWS];
     for &(c, x, y, _, _) in &children {
-        if in_form(x, y) && visible(c) {
+        if in_form(x, y) && !is_label(x) && visible(c) {
             used[row_of(y)] = true;
         }
     }
+    // A label left alone on its row ("Options" when only Encryption shows below
+    // it) goes down to the next used row that has no label of its own.
+    let mut labelled = [false; ROWS];
+    for &(c, x, y, _, _) in &children {
+        if in_form(x, y) && is_label(x) && visible(c) && used[row_of(y)] {
+            labelled[row_of(y)] = true;
+        }
+    }
+    let mut moved = Vec::new();
+    for &(c, x, y, _, _) in &children {
+        let r = row_of(y);
+        if in_form(x, y) && is_label(x) && visible(c) && !used[r] {
+            if let Some(to) = (r + 1..ROWS).find(|&t| used[t] && !labelled[t]) {
+                labelled[to] = true;
+                moved.push((c, (to - r) as i32 * 34));
+            }
+        }
+    }
     for (c, x, y, w, h) in children {
+        let y = y + moved.iter().find(|(m, _)| *m == c).map_or(0, |(_, d)| *d);
         let y = if in_form(x, y) { y - 34 * used[..row_of(y)].iter().filter(|u| !**u).count() as i32 } else { y };
         let _ = SetWindowPos(c, None, x * dpi / 96, y * dpi / 96, w * dpi / 96, h * dpi / 96, SWP_NOZORDER | SWP_NOACTIVATE);
     }

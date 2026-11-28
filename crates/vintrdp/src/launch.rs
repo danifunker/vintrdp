@@ -209,9 +209,10 @@ impl ServerKind {
         }
     }
 
-    /// RDP's own encryption: RDP and VNC; X11 has none to turn on or off.
+    /// The Encryption option: RDP servers only.
     pub fn has_encryption(self) -> bool {
-        self != ServerKind::X11
+        // RDP's own encryption: VNC negotiates its own (VeNCrypt, RSA-AES), X11 has none.
+        !matches!(self, ServerKind::Vnc | ServerKind::X11)
     }
 
     /// The "fall back to RDP 4" option: RDP 5 servers.
@@ -385,25 +386,6 @@ pub fn choose_message(computer: &str) -> String {
     format!("{} answers on more than one protocol. Which should this connection use? vintrdp remembers the choice.", computer.trim())
 }
 
-/// An address without its scheme and query: what to detect afresh.
-/// `vnc://h:1` is `h:5901`, `vnc://h::5905` is `h:5905`.
-fn bare_address(address: &str) -> String {
-    let a = address.trim();
-    let Some((scheme, rest)) = a.split_once("://") else { return a.to_string() };
-    let rest = rest.split('?').next().unwrap_or("").trim_end_matches('/');
-    if scheme.eq_ignore_ascii_case("vnc") {
-        if let Some((host, port)) = rest.split_once("::") {
-            return format!("{host}:{port}");
-        }
-        if let Some((host, n)) = rest.rsplit_once(':') {
-            if let Ok(n) = n.parse::<u16>() {
-                return format!("{host}:{}", if n < 100 { 5900 + n } else { n });
-            }
-        }
-    }
-    rest.to_string()
-}
-
 impl Form {
     /// On Automatic, an address with no scheme is detected before connecting.
     pub fn wants_detection(&self) -> bool {
@@ -416,12 +398,17 @@ impl Form {
         if !always && !self.wants_detection() {
             return Detected::NotNeeded;
         }
-        let address = bare_address(&self.computer);
+        let address = vintrdp_core::detect::bare_address(&self.computer);
         let found = match vintrdp_core::detect::detect(&address) {
             Ok(f) => f,
+            // On Connect, what can't be asked is tried as RDP, as before detection.
+            Err(_) if !always => return Detected::NotNeeded,
             Err(e) => return Detected::Nothing(e),
         };
         match found.len() {
+            // On Connect, nothing answering means RDP as before: a slow or busy
+            // server still gets its connection, and RDP says if it's down.
+            0 if !always => Detected::NotNeeded,
             0 => Detected::Nothing(format!(
                 "{address} didn't answer on RDP, VNC or XDMCP (RDP on 3389, VNC on 5900 to 5909, XDMCP on 177, or the port given). Choose the kind of server, or give an address such as rdp://host:port."
             )),
@@ -437,7 +424,13 @@ impl Form {
     /// matching kind of server (an RDP server keeps an RDP kind already chosen).
     pub fn apply_found(&mut self, found: &vintrdp_core::detect::Found) {
         use vintrdp_core::Protocol;
-        self.computer = found.address.clone();
+        // The address's options (?visual=, &indirect...) stay when the scheme does.
+        let scheme = |a: &str| a.trim().split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+        let options = self.computer.split_once('?').map(|(_, q)| q.to_string()).filter(|_| scheme(&self.computer) == scheme(&found.address));
+        self.computer = match options {
+            Some(q) => format!("{}?{q}", found.address),
+            None => found.address.clone(),
+        };
         self.server = match found.protocol {
             Protocol::Vnc => ServerKind::Vnc,
             Protocol::X11 => ServerKind::X11,
@@ -1154,7 +1147,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn detected_address_keeps_its_options() {
+        use vintrdp_core::detect::Found;
+        let mut f = Form { computer: "xdmcp://aix43:17702?visual=pseudocolor8&indirect".into(), ..Form::default() };
+        f.apply_found(&Found { protocol: vintrdp_core::Protocol::X11, address: "xdmcp://aix43:17702".into(), label: String::new() });
+        assert_eq!(f.computer, "xdmcp://aix43:17702?visual=pseudocolor8&indirect");
+        assert_eq!(f.server, ServerKind::X11);
+        let mut f = Form { computer: "xdmcp://box?visual=pseudocolor8".into(), ..Form::default() };
+        f.apply_found(&Found { protocol: vintrdp_core::Protocol::Rdp, address: "rdp://box:3389".into(), label: String::new() });
+        assert_eq!(f.computer, "rdp://box:3389");
+    }
+
+    #[test]
     fn bare_addresses() {
+        use vintrdp_core::detect::bare_address;
         assert_eq!(bare_address("host"), "host");
         assert_eq!(bare_address("rdp://host:3390"), "host:3390");
         assert_eq!(bare_address("vnc://host:1"), "host:5901");

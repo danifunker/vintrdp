@@ -664,15 +664,36 @@ fn read_password() -> Result<String, String> {
 /// Typing stays hidden while it lives, when stdin is a terminal; echo comes back on drop.
 struct EchoOff(#[cfg(unix)] libc::termios, #[cfg(windows)] u32);
 
+/// The terminal's settings before echo went off, for Ctrl-C to put back.
+#[cfg(unix)]
+static SAVED_TERMIOS: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
+
+/// Ctrl-C at the password prompt: echo back on, then the usual end.
+#[cfg(unix)]
+extern "C" fn restore_echo_and_quit(sig: libc::c_int) {
+    // SAFETY: tcsetattr, signal and raise are async-signal-safe; SAVED_TERMIOS
+    // is set before this handler is installed.
+    unsafe {
+        if let Some(t) = SAVED_TERMIOS.get() {
+            libc::tcsetattr(0, libc::TCSANOW, t);
+        }
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
 #[cfg(unix)]
 impl EchoOff {
     fn new() -> Option<EchoOff> {
-        // SAFETY: tcgetattr/tcsetattr on stdin with a termios we own.
+        // SAFETY: tcgetattr/tcsetattr on stdin with a termios we own; the
+        // handler only touches what's set before it.
         unsafe {
             let mut t: libc::termios = std::mem::zeroed();
             if libc::isatty(0) == 0 || libc::tcgetattr(0, &mut t) != 0 {
                 return None;
             }
+            let _ = SAVED_TERMIOS.set(t);
+            libc::signal(libc::SIGINT, restore_echo_and_quit as *const () as libc::sighandler_t);
             let mut quiet = t;
             quiet.c_lflag &= !libc::ECHO;
             (libc::tcsetattr(0, libc::TCSANOW, &quiet) == 0).then_some(EchoOff(t))
@@ -683,8 +704,11 @@ impl EchoOff {
 #[cfg(unix)]
 impl Drop for EchoOff {
     fn drop(&mut self) {
-        // SAFETY: restores the settings tcgetattr gave us.
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &self.0) };
+        // SAFETY: restores the settings tcgetattr gave us, and Ctrl-C's default.
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &self.0);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+        }
     }
 }
 
@@ -694,6 +718,22 @@ unsafe extern "system" {
     fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
     fn GetConsoleMode(console: *mut std::ffi::c_void, mode: *mut u32) -> i32;
     fn SetConsoleMode(console: *mut std::ffi::c_void, mode: u32) -> i32;
+    fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+}
+
+/// The console's mode before echo went off, for Ctrl-C to put back.
+#[cfg(windows)]
+static SAVED_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Ctrl-C or Ctrl-Break at the password prompt: echo back on, then the usual end.
+#[cfg(windows)]
+unsafe extern "system" fn restore_echo(_: u32) -> i32 {
+    let mode = SAVED_MODE.load(std::sync::atomic::Ordering::Acquire);
+    if mode != u32::MAX {
+        // SAFETY: our stdin's mode, as GetConsoleMode gave it.
+        unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), mode) };
+    }
+    0
 }
 
 #[cfg(windows)]
@@ -711,6 +751,8 @@ impl EchoOff {
             if GetConsoleMode(h, &mut mode) == 0 {
                 return None;
             }
+            SAVED_MODE.store(mode, std::sync::atomic::Ordering::Release);
+            SetConsoleCtrlHandler(Some(restore_echo), 1);
             (SetConsoleMode(h, mode & !ENABLE_ECHO_INPUT) != 0).then_some(EchoOff(mode))
         }
     }
@@ -719,8 +761,11 @@ impl EchoOff {
 #[cfg(windows)]
 impl Drop for EchoOff {
     fn drop(&mut self) {
-        // SAFETY: puts back the mode GetConsoleMode gave us.
-        unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), self.0) };
+        // SAFETY: puts back the mode GetConsoleMode gave us, and Ctrl-C's handler.
+        unsafe {
+            SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), self.0);
+            SetConsoleCtrlHandler(Some(restore_echo), 0);
+        }
     }
 }
 

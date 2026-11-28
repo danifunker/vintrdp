@@ -120,6 +120,7 @@ impl Transport {
     pub fn connect(server: &str, port: u16) -> io::Result<Transport> {
         let mut last = io::Error::new(io::ErrorKind::NotFound, format!("could not resolve {server}"));
         for addr in (server, port).to_socket_addrs()? {
+            crate::detect::settle_before_connecting(addr);
             match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
                 Ok(tcp) => return Transport::from_tcp(tcp),
                 Err(e) => last = e,

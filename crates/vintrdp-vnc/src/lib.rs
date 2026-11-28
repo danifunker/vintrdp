@@ -182,9 +182,10 @@ impl Stats {
             return;
         }
         let secs = span.as_secs_f64();
-        let wait = if self.waits > 0 { format!(", {:.0} ms from request to update", self.waited.as_secs_f64() * 1000.0 / self.waits as f64) } else { String::new() };
+        // Requests go out as an update starts, so this is mostly the time between updates.
+        let wait = if self.waits > 0 { format!(", {:.0} ms between updates", self.waited.as_secs_f64() * 1000.0 / self.waits as f64) } else { String::new() };
         eprintln!(
-            "vintrdp: VNC {:.1} updates/s, {:.2} Mpixels/s, {:.0} KB/s, busy {:.0}% of the time{wait}",
+            "vintrdp: VNC {:.1} updates/s, {:.2} Mpixels/s, {:.0} KB/s decoded, busy {:.0}% of the time{wait}",
             self.updates as f64 / secs,
             self.pixels as f64 / secs / 1e6,
             (received - self.received) as f64 / secs / 1024.0,
@@ -249,6 +250,8 @@ impl Client {
         self.resize(host, width, height);
         host.desktop_name(&name);
         self.request(false)?;
+        // The statistics start now: the logon and the handshake aren't updates.
+        self.stats = Stats { received: self.reader.received, ..Stats::new() };
         Ok(ServerInit { width, height, name, minor })
     }
 
@@ -271,16 +274,24 @@ impl Client {
                     }
                     self.reader.skip(1)?;
                     let count = self.reader.u16()?;
-                    if !self.state.continuous.load(Ordering::Acquire) {
+                    // A size change comes first in its update: then the early
+                    // request would be for the old size, so it waits.
+                    let first = if count > 0 { Some(self.rect_header()?) } else { None };
+                    let resizing = first.is_some_and(|(.., e)| e == decode::DESKTOP_SIZE || e == decode::EXTENDED_DESKTOP_SIZE);
+                    if !self.state.continuous.load(Ordering::Acquire) && !resizing {
                         self.request(true)?;
                     }
-                    if self.update(host, &mut decoder, count)? {
+                    if self.update(host, &mut decoder, count, first)? {
                         // A new size: the whole screen, at that size.
                         if self.state.continuous.load(Ordering::Acquire) {
                             self.enable_continuous()?;
                         } else {
                             self.request(false)?;
                         }
+                    } else if resizing && !self.state.continuous.load(Ordering::Acquire) {
+                        // The size again but unchanged (QEMU sends it with each full
+                        // update): the request held back above, now.
+                        self.request(true)?;
                     }
                     host.updated();
                     self.stats.updates += 1;
@@ -342,13 +353,22 @@ impl Client {
     }
 
     /// The rectangles of an update; true if the desktop's size changed.
-    fn update(&mut self, host: &dyn Host, decoder: &mut Decoder, count: u16) -> io::Result<bool> {
+    /// A rectangle's header: x, y, width, height, encoding.
+    fn rect_header(&mut self) -> io::Result<(u16, u16, u16, u16, i32)> {
         let r = &mut self.reader;
+        Ok((r.u16()?, r.u16()?, r.u16()?, r.u16()?, r.i32()?))
+    }
+
+    /// `first`: the first rectangle's header, already read.
+    fn update(&mut self, host: &dyn Host, decoder: &mut Decoder, count: u16, mut first: Option<(u16, u16, u16, u16, i32)>) -> io::Result<bool> {
         let mut canvas = HostCanvas(host);
         let mut resized = false;
         for _ in 0..count {
-            let (x, y, w, h) = (r.u16()?, r.u16()?, r.u16()?, r.u16()?);
-            let encoding = r.i32()?;
+            let (x, y, w, h, encoding) = match first.take() {
+                Some(header) => header,
+                None => self.rect_header()?,
+            };
+            let r = &mut self.reader;
             if self.verbose && decoder.first_use(encoding) {
                 eprintln!("vintrdp: VNC encoding {encoding} in use");
             }
@@ -620,11 +640,13 @@ mod tests {
             assert!(encodings.contains(&-312) && encodings.contains(&-313), "{encodings:?}");
             assert_eq!(read_n(&mut s, 10), [3, 0, 0, 0, 0, 0, 0, 4, 0, 2]);
 
-            // The next request comes as soon as an update's header has.
-            s.write_all(&[0, 0, 0, 2]).unwrap();
+            // The next request comes as soon as an update's header (and its
+            // first rectangle's, to rule out a size change) has.
+            let mut m = vec![0, 0, 0, 2];
+            m.extend(rect(0, 0, 4, 2, 0));
+            s.write_all(&m).unwrap();
             assert_eq!(read_n(&mut s, 10), [3, 1, 0, 0, 0, 0, 0, 4, 0, 2]);
-            let mut m = rect(0, 0, 4, 2, 0);
-            m.extend([0; 32]);
+            let mut m = vec![0; 32];
             m.extend(rect(0, 0, 0, 0, -258)); // QEMU's keys
             s.write_all(&m).unwrap();
 
@@ -636,7 +658,8 @@ mod tests {
             }
 
             // The same size again (QEMU sends it with full updates) is no
-            // change; a new one is asked for whole.
+            // change: the usual request, after the update. A new one is asked
+            // for whole, and only at the new size: no early request at the old.
             let mut m = vec![0, 0, 0, 1];
             m.extend(rect(0, 0, 4, 2, -223));
             s.write_all(&m).unwrap();
@@ -644,7 +667,6 @@ mod tests {
             let mut m = vec![0, 0, 0, 1];
             m.extend(rect(0, 0, 8, 2, -223));
             s.write_all(&m).unwrap();
-            assert_eq!(read_n(&mut s, 10), [3, 1, 0, 0, 0, 0, 0, 4, 0, 2]);
             assert_eq!(read_n(&mut s, 10), [3, 0, 0, 0, 0, 0, 0, 8, 0, 2]);
 
             // A fence is answered, without flags.

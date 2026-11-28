@@ -10,15 +10,19 @@
 
 use std::net::TcpStream;
 
+// Each system takes only some of these (OpenBSD none: it keeps its own timing).
 /// Probe after this many seconds of silence.
+#[allow(dead_code)]
 const IDLE: u32 = 15;
 /// Then every this many seconds.
+#[allow(dead_code)]
 const INTERVAL: u32 = 3;
 /// Give up after this many unanswered probes: about 30 s in all. (Windows
 /// fixes the count itself.)
-#[cfg(unix)]
+#[allow(dead_code)]
 const PROBES: u32 = 5;
 /// Unacknowledged data gives up after this many seconds.
+#[allow(dead_code)]
 const DATA_TIMEOUT: u32 = 30;
 
 #[cfg(unix)]

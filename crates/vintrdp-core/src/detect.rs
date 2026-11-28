@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::config::Protocol;
 
-const WAIT: Duration = Duration::from_millis(2500);
+/// The whole detection's time: emulated machines and old servers answer slowly.
+const BUDGET: Duration = Duration::from_millis(3000);
 
 /// A protocol the host answered on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,49 +60,80 @@ fn url_host(host: &str) -> String {
     if host.contains(':') { format!("[{host}]") } else { host.to_string() }
 }
 
-/// Ask `address` (no scheme) what it speaks. In the order RDP, VNC (by
-/// display), XDMCP; empty when nothing answered.
+/// An address without its scheme and query: what to detect. `vnc://h:1` is
+/// `h:5901`, `vnc://h::5905` is `h:5905`; `rdp://h:3390` is `h:3390`.
+pub fn bare_address(address: &str) -> String {
+    let a = address.trim();
+    let Some((scheme, rest)) = a.split_once("://") else { return a.to_string() };
+    let rest = rest.split('?').next().unwrap_or("").trim_end_matches('/');
+    if scheme.eq_ignore_ascii_case("vnc") {
+        if let Some((host, port)) = rest.split_once("::") {
+            return format!("{host}:{port}");
+        }
+        if let Some((host, n)) = rest.rsplit_once(':') {
+            if let Ok(n) = n.parse::<u16>() {
+                return format!("{host}:{}", if n < 100 { 5900 + n } else { n });
+            }
+        }
+    }
+    rest.to_string()
+}
+
+/// Ask `address` (with or without a scheme) what it speaks. In the order RDP,
+/// VNC (by display), XDMCP; empty when nothing answered. Every address the
+/// name resolves to is asked; the answers name the host as given.
 pub fn detect(address: &str) -> Result<Vec<Found>, String> {
-    let (host, port) = split(address)?;
-    let addr = (host.as_str(), 0).to_socket_addrs().map_err(|e| format!("could not find {host}: {e}"))?.next().ok_or_else(|| format!("could not find {host}"))?;
+    let bare = bare_address(address);
+    if bare.is_empty() || bare.starts_with(':') || bare.starts_with('*') {
+        return Err("This address listens for X programs or broadcasts for a login: there's no one host to ask.".into());
+    }
+    let (host, port) = split(&bare)?;
+    let mut ips: Vec<std::net::IpAddr> = Vec::new();
+    for a in (host.as_str(), 0).to_socket_addrs().map_err(|e| format!("could not find {host}: {e}"))? {
+        if !ips.contains(&a.ip()) {
+            ips.push(a.ip());
+        }
+    }
+    if ips.is_empty() {
+        return Err(format!("could not find {host}"));
+    }
     let rdp_ports: Vec<u16> = port.map_or(vec![3389], |p| vec![p]);
     let vnc_ports: Vec<u16> = port.map_or((5900..=5909).collect(), |p| vec![p]);
     let xdmcp_port = port.unwrap_or(177);
+    // Every probe works to one deadline, so none can answer after it's past.
+    let deadline = Instant::now() + BUDGET;
 
     let (tx, rx) = mpsc::channel();
     let mut asked = 0;
-    for (i, &p) in rdp_ports.iter().enumerate() {
+    for &ip in &ips {
+        for (i, &p) in rdp_ports.iter().enumerate() {
+            let tx = tx.clone();
+            asked += 1;
+            std::thread::spawn(move || {
+                let _ = tx.send((0, i, is_rdp(SocketAddr::new(ip, p), deadline).then_some(p).map(|p| (p, String::new()))));
+            });
+        }
+        for (i, &p) in vnc_ports.iter().enumerate() {
+            let tx = tx.clone();
+            asked += 1;
+            std::thread::spawn(move || {
+                let _ = tx.send((1, i, is_vnc(SocketAddr::new(ip, p), deadline).then_some(p).map(|p| (p, String::new()))));
+            });
+        }
         let tx = tx.clone();
-        let at = SocketAddr::new(addr.ip(), p);
         asked += 1;
         std::thread::spawn(move || {
-            let _ = tx.send((0, i, is_rdp(at).then_some(p).map(|p| (p, String::new()))));
-        });
-    }
-    for (i, &p) in vnc_ports.iter().enumerate() {
-        let tx = tx.clone();
-        let at = SocketAddr::new(addr.ip(), p);
-        asked += 1;
-        std::thread::spawn(move || {
-            let _ = tx.send((1, i, is_vnc(at).then_some(p).map(|p| (p, String::new()))));
-        });
-    }
-    {
-        let tx = tx.clone();
-        let at = SocketAddr::new(addr.ip(), xdmcp_port);
-        asked += 1;
-        std::thread::spawn(move || {
-            let _ = tx.send((2, 0, xdmcp_willing(at).map(|name| (xdmcp_port, name))));
+            let _ = tx.send((2, 0, xdmcp_willing(SocketAddr::new(ip, xdmcp_port), deadline).map(|name| (xdmcp_port, name))));
         });
     }
     drop(tx);
 
-    let deadline = Instant::now() + WAIT + Duration::from_millis(700);
-    let mut answers = Vec::new();
+    let mut answers: Vec<(u8, usize, (u16, String))> = Vec::new();
     for _ in 0..asked {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = (deadline + Duration::from_millis(200)).saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
-            Ok((kind, order, Some(hit))) => answers.push((kind, order, hit)),
+            // The same protocol on the same port through another address: once.
+            Ok((kind, order, Some(hit))) if !answers.iter().any(|(k, _, h)| *k == kind && h.0 == hit.0) => answers.push((kind, order, hit)),
             Ok(_) => {}
             Err(_) => break,
         }
@@ -127,10 +159,35 @@ pub fn detect(address: &str) -> Result<Vec<Found>, String> {
         .collect())
 }
 
-fn open(at: SocketAddr) -> Option<TcpStream> {
-    let tcp = TcpStream::connect_timeout(&at, WAIT).ok()?;
-    tcp.set_read_timeout(Some(WAIT)).ok()?;
-    tcp.set_write_timeout(Some(WAIT)).ok()?;
+/// RDP addresses just probed, and when: an old server (NT 4.0) needs a moment
+/// to tidy up after the probe's connection before it takes the real one.
+static PROBED: std::sync::Mutex<Vec<(SocketAddr, Instant)>> = std::sync::Mutex::new(Vec::new());
+const SETTLE: Duration = Duration::from_millis(1500);
+
+/// Before connecting to `at` over RDP: wait out the rest of the settle time if
+/// detection probed it a moment ago.
+pub fn settle_before_connecting(at: SocketAddr) {
+    let wait = {
+        let mut probed = PROBED.lock().unwrap_or_else(|e| e.into_inner());
+        probed.retain(|(_, t)| t.elapsed() < SETTLE);
+        probed.iter().find(|(a, _)| *a == at).map(|(_, t)| SETTLE.saturating_sub(t.elapsed()))
+    };
+    if let Some(w) = wait {
+        std::thread::sleep(w);
+    }
+}
+
+/// What's left until `deadline`, or None once it's past.
+fn left(deadline: Instant) -> Option<Duration> {
+    let d = deadline.saturating_duration_since(Instant::now());
+    (d >= Duration::from_millis(50)).then_some(d)
+}
+
+fn open(at: SocketAddr, deadline: Instant) -> Option<TcpStream> {
+    let tcp = TcpStream::connect_timeout(&at, left(deadline)?).ok()?;
+    let rest = left(deadline)?;
+    tcp.set_read_timeout(Some(rest)).ok()?;
+    tcp.set_write_timeout(Some(rest)).ok()?;
     Some(tcp)
 }
 
@@ -140,7 +197,7 @@ fn open(at: SocketAddr) -> Option<TcpStream> {
 /// hangs up on that straight away; only then is it asked again, with RDP's
 /// negotiation. One connection at a time, never left hanging: old servers have
 /// few connection slots.
-fn is_rdp(at: SocketAddr) -> bool {
+fn is_rdp(at: SocketAddr, deadline: Instant) -> bool {
     const PLAIN: [u8; 11] = [3, 0, 0, 11, 6, 0xe0, 0, 0, 0, 0, 0];
     const NEGOTIATE: [u8; 19] = [3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0];
     enum Reply {
@@ -148,8 +205,8 @@ fn is_rdp(at: SocketAddr) -> bool {
         HungUp,
         Nothing,
     }
-    fn ask(at: SocketAddr, request: &[u8]) -> Reply {
-        let Some(mut tcp) = open(at) else { return Reply::Nothing };
+    fn ask(at: SocketAddr, deadline: Instant, request: &[u8]) -> Reply {
+        let Some(mut tcp) = open(at, deadline) else { return Reply::Nothing };
         let mut reply = [0u8; 4];
         if tcp.write_all(request).is_err() {
             return Reply::HungUp;
@@ -161,32 +218,38 @@ fn is_rdp(at: SocketAddr) -> bool {
             Err(_) => Reply::HungUp,
         }
     }
-    match ask(at, &PLAIN) {
+    let rdp = match ask(at, deadline, &PLAIN) {
         Reply::Tpkt => true,
-        Reply::HungUp => matches!(ask(at, &NEGOTIATE), Reply::Tpkt),
+        Reply::HungUp => matches!(ask(at, deadline, &NEGOTIATE), Reply::Tpkt),
         Reply::Nothing => false,
+    };
+    if rdp {
+        PROBED.lock().unwrap_or_else(|e| e.into_inner()).push((at, Instant::now()));
     }
+    rdp
 }
 
 /// A VNC server speaks first: "RFB 003.008\n".
-fn is_vnc(at: SocketAddr) -> bool {
-    let Some(mut tcp) = open(at) else { return false };
+fn is_vnc(at: SocketAddr, deadline: Instant) -> bool {
+    let Some(mut tcp) = open(at, deadline) else { return false };
     let mut greeting = [0u8; 12];
     tcp.read_exact(&mut greeting).is_ok() && greeting.starts_with(b"RFB ")
 }
 
 /// An XDMCP Query: Willing comes back with the host's name.
-fn xdmcp_willing(at: SocketAddr) -> Option<String> {
+fn xdmcp_willing(at: SocketAddr, deadline: Instant) -> Option<String> {
     let bind: SocketAddr = if at.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
     let udp = UdpSocket::bind(bind).ok()?;
-    udp.set_read_timeout(Some(WAIT)).ok()?;
+    udp.set_read_timeout(Some(left(deadline)?)).ok()?;
     // Version 1, Query, length 1: no authentication names.
     udp.send_to(&[0, 1, 0, 2, 0, 1, 0], at).ok()?;
     let mut buf = [0u8; 512];
-    let started = Instant::now();
-    while started.elapsed() < WAIT {
-        let Ok((n, from)) = udp.recv_from(&mut buf) else { return None };
-        if from.ip() != at.ip() || n < 6 || buf[..4] != [0, 1, 0, 5] {
+    loop {
+        udp.set_read_timeout(Some(left(deadline)?)).ok()?;
+        // From any address: the Query went to one host, and a host with
+        // several may answer from another.
+        let Ok((n, _)) = udp.recv_from(&mut buf) else { return None };
+        if n < 6 || buf[..4] != [0, 1, 0, 5] {
             continue;
         }
         // Willing: authentication name, hostname, status (ARRAY8s).
@@ -200,7 +263,6 @@ fn xdmcp_willing(at: SocketAddr) -> Option<String> {
         let _auth = next();
         return Some(next().unwrap_or_default());
     }
-    None
 }
 
 #[cfg(test)]
