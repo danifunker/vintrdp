@@ -293,23 +293,36 @@ struct Start<'a> {
     log: bool,
 }
 
-fn spawn(s: Start) -> std::io::Result<Agent> {
-    // Numbered across the process: several servers may run in one (tests).
-    static DIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = DIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("vintrdp-dps-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)?;
-    let prologue = dir.join("prologue.ps");
-    std::fs::write(&prologue, PROLOGUE)?;
+/// A new folder of our own in the temp folder: a name no one can guess,
+/// made by us (an existing one is refused), only ours to read on Unix.
+fn work_dir() -> std::io::Result<PathBuf> {
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    let mut last = None;
+    for _ in 0..8 {
+        let name: String = crate::new_cookie().iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("vintrdp-dps-{name}"));
+        match b.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap())
+}
+
+/// Ghostscript as a context: the page the drawable, the flag files in `dir`.
+fn command(s: &Start, dir: &Path, prologue: &Path) -> Command {
     // The page in points at 96 pixels an inch: the drawable's size in pixels.
     let points = |px: u32| format!("{}", px as f64 * 72.0 / 96.0);
+    // The folder ends in a separator, for the permit and the flag files alike.
+    let folder = format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR);
     let mut cmd = Command::new(s.gs);
     cmd.arg("-q")
         .arg("-dNOPAUSE")
         .arg("-dSAFER")
         // The interrupt flag files (prologue.ps).
-        .arg(format!("--permit-file-read={}{}", dir.display(), std::path::MAIN_SEPARATOR))
+        .arg(format!("--permit-file-read={folder}"))
         .arg("-sDEVICE=bitrgbtags")
         .arg("-r96")
         .arg(format!("-dDEVICEWIDTHPOINTS={}", points(s.width.max(1))))
@@ -324,15 +337,30 @@ fn spawn(s: Start) -> std::io::Result<Agent> {
         .arg(format!("-dVW={}", s.width.max(1)))
         .arg(format!("-dVH={}", s.height.max(1)))
         .arg("-dVRES=96")
-        .arg(format!("-sVDIR={}", dir.display()))
+        .arg(format!("-sVDIR={folder}"))
         .arg(format!("-sOutputFile={}", dir.join("p%d.pam").display()))
-        .arg(&prologue)
+        .arg(prologue)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let (mut stdin, mut stdout, stderr) = (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    cmd
+}
+
+fn spawn(s: Start) -> std::io::Result<Agent> {
+    let dir = work_dir()?;
+    let prologue = dir.join("prologue.ps");
+    let child = std::fs::write(&prologue, PROLOGUE).and_then(|_| command(&s, &dir, &prologue).spawn());
+    let child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+    };
+    // From here, dropping the agent ends Ghostscript and removes the folder.
     let (itx, irx) = mpsc::channel::<Vec<u8>>();
+    let mut agent = Agent { id: s.id, child, input: itx, dir };
+    let (mut stdin, mut stdout, stderr) = (agent.child.stdin.take().unwrap(), agent.child.stdout.take().unwrap(), agent.child.stderr.take().unwrap());
     std::thread::Builder::new().name("x11-dps-in".into()).spawn(move || {
         for f in irx {
             if stdin.write_all(&f).and_then(|_| stdin.flush()).is_err() {
@@ -372,7 +400,7 @@ fn spawn(s: Start) -> std::io::Result<Agent> {
             }
         }
     })?;
-    Ok(Agent { id, child, input: itx, dir })
+    Ok(agent)
 }
 
 /// A page file: width, height, and each pixel's colour if painted.
@@ -409,7 +437,7 @@ impl State {
             2 | 13 => self.dps_create_context(ctx, r),
             // PSCreateSpace
             3 => {
-                let sxid = self.dps_new_id(ctx, r.u32()?)?;
+                let sxid = self.new_id(ctx, r.u32()?)?;
                 self.dps.spaces.insert(sxid, ctx.slot);
                 Ok(None)
             }
@@ -440,6 +468,7 @@ impl State {
                 }
                 let gone: Vec<u32> = self.dps.contexts.iter().filter(|c| c.1.space == sxid).map(|c| *c.0).collect();
                 self.dps_remove(&gone);
+                self.dps.sched.free_made_by(&[sxid]);
                 Ok(None)
             }
             // PSReset: the input not yet run is thrown away, and the
@@ -475,7 +504,7 @@ impl State {
             // (a forked one's first, so its output has somewhere to go).
             9 => {
                 let cpsid = r.u32()?;
-                let cxid = self.dps_new_id(ctx, r.u32()?)?;
+                let cxid = self.new_id(ctx, r.u32()?)?;
                 let Some((&old, _)) = self.dps.contexts.iter().find(|c| c.1.cpsid == cpsid) else { return Err(XError(self.dps_error(BAD_CONTEXT), cpsid)) };
                 let c = &self.dps.contexts[&old];
                 let space = c.space;
@@ -511,7 +540,10 @@ impl State {
             12 => {
                 let cxid = r.u32()?;
                 let (enable, disable, next) = (r.u32()?, r.u32()?, r.u32()?);
-                let c = self.dps_context_mut(cxid)?;
+                self.dps_context(cxid)?;
+                // An alias's mask is its Ghostscript's, as its status is.
+                let key = self.dps_agent_of(cxid).unwrap_or(cxid);
+                let c = self.dps_context_mut(key)?;
                 c.mask = (c.mask | enable) & !disable;
                 c.next_mask |= next;
                 Ok(None)
@@ -537,13 +569,6 @@ impl State {
         DPS_FIRST_ERROR + e
     }
 
-    fn dps_new_id(&self, ctx: &Ctx, id: u32) -> Result<u32, XError> {
-        if self.dps.contexts.contains_key(&id) || self.dps.spaces.contains_key(&id) {
-            return Err(XError(BAD_ID_CHOICE, id));
-        }
-        self.new_id(ctx, id)
-    }
-
     fn dps_context(&self, cxid: u32) -> Result<&Context, XError> {
         self.dps.contexts.get(&cxid).filter(|_| cxid & CHILD != CHILD).ok_or(XError(DPS_FIRST_ERROR + BAD_CONTEXT, cxid))
     }
@@ -553,7 +578,7 @@ impl State {
     }
 
     fn dps_create_context(&mut self, ctx: &Ctx, r: &mut Reader) -> Answer {
-        let cxid = self.dps_new_id(ctx, r.u32()?)?;
+        let cxid = self.new_id(ctx, r.u32()?)?;
         let sxid = r.u32()?;
         let (drawable, gc) = (r.u32()?, r.u32()?);
         let (x, y) = (r.u16()? as i16 as i32, r.u16()? as i16 as i32);
@@ -572,10 +597,10 @@ impl State {
         if gc != 0 && !matches!(self.resources.get(&gc), Some(Resource::Gc(_))) {
             return Err(XError(BAD_GC, gc));
         }
-        // A space named for the first time is made for it.
-        if !self.dps.spaces.contains_key(&sxid) {
-            self.dps_new_id(ctx, sxid)?;
-            self.dps.spaces.insert(sxid, ctx.slot);
+        // A space named for the first time is made for it, once it runs.
+        let new_space = !self.dps.spaces.contains_key(&sxid);
+        if new_space && (sxid == cxid || self.new_id(ctx, sxid).is_err()) {
+            return Err(XError(BAD_ID_CHOICE, sxid));
         }
         let cpsid = self.dps.next_cpsid;
         self.dps.next_cpsid += 1;
@@ -585,6 +610,9 @@ impl State {
         if let Err(e) = self.dps_start(cxid) {
             self.dps.contexts.remove(&cxid);
             return Err(e);
+        }
+        if new_space {
+            self.dps.spaces.insert(sxid, ctx.slot);
         }
         if self.verbose {
             eprintln!("vintrdp: DPS: context {cxid:#x} ({cpsid}) on {drawable:#x}, origin {x},{y}, cube {cube:?}");
@@ -725,20 +753,52 @@ impl State {
             return self.dps_feed(key);
         }
         if c.blocked {
-            c.delivered = k;
-            let mut out = sched::Answers::new();
-            self.dps.sched.forget(key, false, &mut out);
-            for ch in self.dps.contexts.values_mut().filter_map(|c| c.child.as_mut()) {
-                if ch.joiner == Some(key) {
-                    ch.joiner = None;
-                }
-            }
-            self.dps_answers(out);
-            return self.dps_answer(key, &format!("{k} vintrdp_interrupted"));
+            return self.dps_interrupt_blocked(key);
         }
         let dir = c.agent.as_ref().unwrap().dir.clone();
         let _ = std::fs::write(dir.join(format!("int{k}")), b"");
         c.deadline = Some(Instant::now() + INTERRUPT_WAIT);
+    }
+
+    /// A context waiting on a lock, a condition or a child is interrupted:
+    /// told now, or (from wait) once it has its lock back.
+    fn dps_interrupt_blocked(&mut self, key: u32) {
+        let Some(c) = self.dps.contexts.get_mut(&key) else { return };
+        let k = c.interrupts;
+        c.delivered = k;
+        c.deadline = None;
+        if let Some(a) = &c.agent {
+            let _ = std::fs::remove_file(a.dir.join(format!("int{k}")));
+        }
+        self.dps_unjoin(key);
+        let mut out = sched::Answers::new();
+        self.dps.sched.interrupt(key, format!("{k} vintrdp_interrupted"), &mut out);
+        self.dps_answers(out);
+    }
+
+    /// The child this context was joining, if any, is no longer joined.
+    fn dps_unjoin(&mut self, key: u32) {
+        for ch in self.dps.contexts.values_mut().filter_map(|c| c.child.as_mut()) {
+            if ch.joiner == Some(key) {
+                ch.joiner = None;
+            }
+        }
+    }
+
+    /// The colours setXrgbactual allocated for a context, given back.
+    fn dps_free_actual(&mut self, key: u32) {
+        let Some(c) = self.dps.contexts.get_mut(&key) else { return };
+        let (slot, colormap, actual) = (c.slot, c.colormap, std::mem::take(&mut c.actual));
+        for pixel in actual.into_values() {
+            self.free_pixel(slot, colormap, pixel);
+        }
+    }
+
+    /// A space's locks and conditions go once none of its contexts runs.
+    fn dps_space_idle(&mut self, space: u32) {
+        if !self.dps.contexts.values().any(|c| c.space == space && c.agent.is_some()) {
+            self.dps.sched.free_made_by(&[space]);
+        }
     }
 
     /// When a busy context's time to see an interrupt runs out.
@@ -756,9 +816,13 @@ impl State {
                 eprintln!("vintrdp: DPS: context {key:#x} didn't see its interrupt: starting it again");
             }
             self.dps_show_pages(key);
-            self.dps.contexts.get_mut(&key).unwrap().agent = None;
+            // The new Ghostscript starts as a new context does.
+            self.dps_free_actual(key);
+            let c = self.dps.contexts.get_mut(&key).unwrap();
+            (c.agent, c.view_clip, c.function) = (None, None, 3);
             let mut out = sched::Answers::new();
             self.dps.sched.forget(key, true, &mut out);
+            self.dps_unjoin(key);
             self.dps_answers(out);
             if self.dps_start(key).is_ok() {
                 // Its first request for input gets interrupt 1.
@@ -821,16 +885,22 @@ impl State {
     }
 
     fn dps_kill(&mut self, key: u32) {
+        let mut space = None;
         if let Some(c) = self.dps.contexts.get_mut(&key) {
             c.agent = None;
             c.deadline = None;
             c.queue.clear();
+            space = Some(c.space);
         }
         let mut out = sched::Answers::new();
         self.dps.sched.forget(key, true, &mut out);
+        self.dps_unjoin(key);
         self.dps_answers(out);
         self.dps_child_ended(key);
         self.dps_status(key, ZOMBIE);
+        if let Some(space) = space {
+            self.dps_space_idle(space);
+        }
     }
 
     /// Contexts gone (their client, their space): out of the locks, and
@@ -838,6 +908,7 @@ impl State {
     fn dps_remove(&mut self, keys: &[u32]) {
         for &k in keys {
             self.dps_kill(k);
+            self.dps_free_actual(k);
         }
         for k in keys {
             self.dps.contexts.remove(k);
@@ -848,7 +919,14 @@ impl State {
     pub fn dps_client_gone(&mut self, slot: u32) {
         let gone: Vec<u32> = self.dps.contexts.iter().filter(|c| c.1.slot == slot).map(|c| *c.0).collect();
         self.dps_remove(&gone);
+        let spaces: Vec<u32> = self.dps.spaces.iter().filter(|s| *s.1 == slot).map(|s| *s.0).collect();
+        self.dps.sched.free_made_by(&spaces);
         self.dps.spaces.retain(|_, s| *s != slot);
+    }
+
+    /// The DPS XIDs in use: contexts and spaces.
+    pub fn dps_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.dps.contexts.keys().filter(|&&k| k & CHILD != CHILD).chain(self.dps.spaces.keys()).copied()
     }
 
     /// What a context's Ghostscript said.
@@ -982,7 +1060,10 @@ impl State {
         let (r16, g16, b16) = (v16(r), v16(g), v16(b));
         let Some(pixel) = self.alloc_exact(slot, colormap, r16, g16, b16) else { return false };
         let rgb = (r16 as u32 >> 8) << 16 | (g16 as u32 >> 8) << 8 | b16 as u32 >> 8;
-        self.dps.contexts.get_mut(&key).unwrap().actual.insert(rgb, pixel);
+        // The same colour again: the earlier cell's reference goes back.
+        if let Some(old) = self.dps.contexts.get_mut(&key).unwrap().actual.insert(rgb, pixel) {
+            self.free_pixel(slot, colormap, old);
+        }
         true
     }
 
@@ -991,14 +1072,16 @@ impl State {
         let op = words.first().copied().unwrap_or("");
         let arg = |i: usize| words.get(i).copied().unwrap_or("");
         let mut out = sched::Answers::new();
-        self.dps.contexts.get_mut(&key).unwrap().blocked = true;
+        let c = self.dps.contexts.get_mut(&key).unwrap();
+        c.blocked = true;
+        let space = c.space;
         match op {
             "lock" => {
-                let id = self.dps.sched.new_lock();
+                let id = self.dps.sched.new_lock(space);
                 out.push((key, sched::lock_name(id)));
             }
             "condition" => {
-                let id = self.dps.sched.new_condition();
+                let id = self.dps.sched.new_condition(space);
                 out.push((key, sched::condition_name(id)));
             }
             "yield" => out.push((key, String::new())),
@@ -1048,6 +1131,10 @@ impl State {
             _ => out.push((key, "/undefined vintrdp_error".into())),
         }
         self.dps_answers(out);
+        // An interrupt it hasn't seen yet, and now it waits: raised at once.
+        if self.dps.contexts.get(&key).is_some_and(|c| c.blocked && c.interrupts > c.delivered) {
+            self.dps_interrupt_blocked(key);
+        }
     }
 
     /// fork: a new context in the parent's space, on its drawable, running

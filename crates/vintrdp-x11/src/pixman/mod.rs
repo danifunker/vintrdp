@@ -975,7 +975,8 @@ fn analyze_extent(img: &Image, e: Box) -> Option<(bool, bool)> {
                 return Some((true, false));
             }
             match &img.filter {
-                Filter::Convolution(p) => (-FIXED_E - ((p[0] - FIXED_1) >> 1), -FIXED_E - ((p[1] - FIXED_1) >> 1), p[0], p[1]),
+                // Wrapping, as filtered(): SetPictureFilter allows any size.
+                Filter::Convolution(p) => (-FIXED_E - (p[0].wrapping_sub(FIXED_1) >> 1), -FIXED_E - (p[1].wrapping_sub(FIXED_1) >> 1), p[0], p[1]),
                 Filter::Bilinear => (-FIXED_1 / 2, -FIXED_1 / 2, FIXED_1, FIXED_1),
                 Filter::Nearest => (-FIXED_E, -FIXED_E, 0, 0),
             }

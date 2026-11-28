@@ -28,8 +28,12 @@ enum State {
     /// In a (string), this deep.
     Str(u32),
     StrEscape(u32),
+    /// After a `<`: `<<`, `<~` or a hex string, by the next byte (which
+    /// may come in the next request).
+    Angle,
     Hex,
-    Ascii85,
+    /// In an ASCII85 string; true just after a `~`.
+    Ascii85(bool),
     Comment,
 }
 
@@ -44,7 +48,6 @@ enum Token {
 /// A binary object sequence's or token's length, if all of its header is there.
 fn binary_len(b: &[u8]) -> Option<Result<usize, ()>> {
     let t = *b.first()?;
-    let hi = |x: u8| x & 1 == 0;
     Some(Ok(match t {
         128..=131 => {
             let big = t == 128 || t == 130;
@@ -69,7 +72,8 @@ fn binary_len(b: &[u8]) -> Option<Result<usize, ()>> {
         142 => 2 + *b.get(1)? as usize,
         143 | 144 => {
             let v = [*b.get(1)?, *b.get(2)?];
-            3 + if hi(t) { u16::from_be_bytes(v) } else { u16::from_le_bytes(v) } as usize
+            // 143 has the length high-order byte first, 144 low-order first.
+            3 + if t == 143 { u16::from_be_bytes(v) } else { u16::from_le_bytes(v) } as usize
         }
         149 => {
             let r = *b.get(1)?;
@@ -136,13 +140,7 @@ impl Names {
                         match c {
                             b'(' => self.state = State::Str(1),
                             b'%' => self.state = State::Comment,
-                            b'<' => {
-                                if data.get(i + 1) == Some(&b'~') {
-                                    self.state = State::Ascii85;
-                                } else if data.get(i + 1) != Some(&b'<') {
-                                    self.state = State::Hex;
-                                }
-                            }
+                            b'<' => self.state = State::Angle,
                             b'/' => self.word.push(b'/'),
                             _ => {}
                         }
@@ -164,16 +162,29 @@ impl Names {
                     _ => {}
                 },
                 State::StrEscape(n) => self.state = State::Str(n),
+                State::Angle => {
+                    self.state = match c {
+                        // A dictionary's `<<`, and an empty hex string.
+                        b'<' | b'>' => State::Text,
+                        b'~' => State::Ascii85(false),
+                        _ => State::Hex,
+                    };
+                    if c == b'<' {
+                        self.push(Token::Other);
+                    }
+                }
                 State::Hex => {
                     if c == b'>' {
                         self.state = State::Text;
                         self.push(Token::Other);
                     }
                 }
-                State::Ascii85 => {
-                    if c == b'>' && out.last() == Some(&b'~') {
+                State::Ascii85(tilde) => {
+                    if c == b'>' && tilde {
                         self.state = State::Text;
                         self.push(Token::Other);
+                    } else {
+                        self.state = State::Ascii85(c == b'~');
                     }
                 }
                 State::Comment => {
@@ -401,5 +412,37 @@ mod tests {
         assert_eq!(n.rewrite(&sys), sys);
         // Bytes past 127 inside a string aren't tokens.
         assert_eq!(n.rewrite(b"(\x80\x93) show"), b"(\x80\x93) show");
+    }
+
+    /// Strings of every kind end where they end, across requests too; a
+    /// user name after them is still spelt out.
+    #[test]
+    fn strings_and_dictionaries() {
+        let mut n = Names::default();
+        n.rewrite(b"5 /lineto defineusername ");
+        let use5 = [148u8, 5];
+        let spelt = b" lineto ";
+        let check = |n: &mut Names, parts: &[&[u8]]| {
+            let mut got = Vec::new();
+            for p in parts {
+                got.extend(n.rewrite(p));
+            }
+            assert!(got.ends_with(spelt), "{:?}", String::from_utf8_lossy(&got));
+        };
+        // A dictionary isn't a hex string, even split after a `<`.
+        check(&mut n, &[b"<< /a 1 >> pop ", &use5]);
+        check(&mut n, &[b"<", b"< /a 1 >> pop ", &use5]);
+        check(&mut n, &[b"<", b"414243> pop ", &use5]);
+        check(&mut n, &[b"<> pop ", &use5]);
+        // ASCII85's end split between requests, and its start.
+        check(&mut n, &[b"<~87cURD]i,\"Ebo80~", b"> pop ", &use5]);
+        check(&mut n, &[b"<", b"~87cURD]i,\"Ebo80~> pop ", &use5]);
+        // 143's length is high-order first, 144's low-order first.
+        let mut s143 = vec![143u8, 0, 3, 148, 5, 0];
+        s143.extend_from_slice(&use5);
+        assert_eq!(n.rewrite(&s143), [&[143u8, 0, 3, 148, 5, 0][..], spelt].concat());
+        let mut s144 = vec![144u8, 2, 0, 148, 5];
+        s144.extend_from_slice(&use5);
+        assert_eq!(n.rewrite(&s144), [&[144u8, 2, 0, 148, 5][..], spelt].concat());
     }
 }

@@ -27,7 +27,8 @@ fn main() {
         let alias = if alias.exists() { format!("include_str!({})", path(&alias)) } else { "\"\"".into() };
         writeln!(out, "    ({dir:?}, include_str!({}), {alias}, &[", path(&d.join("fonts.dir"))).unwrap();
         for f in files {
-            // Inflated here, so the binary carries plain PCF (see the top).
+            // Inflated here, so the binary carries plain PCF (see the top);
+            // the entry keeps its .pcf.gz name, as in fonts.dir.
             let plain = out_dir.join(format!("{dir}-{}", f.trim_end_matches(".gz")));
             std::fs::write(&plain, gunzip(&std::fs::read(d.join(&f)).unwrap())).unwrap();
             writeln!(out, "        ({f:?}, include_bytes!({})),", path(&plain)).unwrap();
@@ -35,10 +36,11 @@ fn main() {
         out.push_str("    ]),\n");
     }
     out.push_str("];\n");
-    std::fs::write(Path::new(&std::env::var("OUT_DIR").unwrap()).join("fonts.rs"), out).unwrap();
+    std::fs::write(out_dir.join("fonts.rs"), out).unwrap();
 }
 
-/// A gzip file's deflate stream, inflated (one member; the header's optional fields skipped).
+/// A gzip file's deflate stream, inflated (one member; the header's
+/// optional fields skipped), checked against the trailer's CRC and size.
 fn gunzip(data: &[u8]) -> Vec<u8> {
     assert!(data.len() > 18 && data[0] == 0x1f && data[1] == 0x8b && data[2] == 8, "not gzip");
     let flags = data[3];
@@ -54,5 +56,21 @@ fn gunzip(data: &[u8]) -> Vec<u8> {
     if flags & 2 != 0 {
         at += 2;
     }
-    miniz_oxide::inflate::decompress_to_vec(&data[at..]).expect("inflate")
+    let plain = miniz_oxide::inflate::decompress_to_vec(&data[at..]).expect("inflate");
+    let le = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+    let (crc, size) = (le(&data[data.len() - 8..][..4]), le(&data[data.len() - 4..]));
+    assert!(size == plain.len() as u32 && crc == crc32(&plain), "a bundled font's gzip trailer doesn't match: damaged?");
+    plain
+}
+
+/// CRC-32 (IEEE), as gzip's trailer has it.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
 }

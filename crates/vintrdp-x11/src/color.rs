@@ -215,8 +215,13 @@ impl State {
         let value = if hint != 0 || (id != COLORMAP && self.colormap_visual(id) == self.colormap_visual(COLORMAP)) { COLORMAP } else { id };
         let c = self.cmap_mut(id)?;
         let out = c.map.alloc_color(slot, r, g, b, hint).map_err(|e| err(e, value));
-        if out.is_ok() && self.installed == id {
-            self.colormap_shown();
+        if let Ok((pixel, ..)) = out {
+            // A new cell is a store, as X.org's FindColor's StoreColors:
+            // an indexed picture format's colours follow.
+            self.render_store_colors(id, &[(pixel, 0, 0, 0, 7)]);
+            if self.installed == id {
+                self.colormap_shown();
+            }
         }
         out
     }
@@ -225,7 +230,21 @@ impl State {
     /// bits a channel): Display PostScript's setXrgbactual.
     pub(crate) fn alloc_exact(&mut self, slot: u32, id: u32, r: u16, g: u16, b: u16) -> Option<u32> {
         let (pixel, ar, ag, ab) = self.alloc(slot, id, r, g, b).ok()?;
-        ((ar >> 8, ag >> 8, ab >> 8) == (r >> 8, g >> 8, b >> 8)).then_some(pixel)
+        if (ar >> 8, ag >> 8, ab >> 8) != (r >> 8, g >> 8, b >> 8) {
+            self.free_pixel(slot, id, pixel);
+            return None;
+        }
+        Some(pixel)
+    }
+
+    /// Give back a cell alloc took.
+    pub(crate) fn free_pixel(&mut self, slot: u32, id: u32, pixel: u32) {
+        if let Ok(c) = self.cmap_mut(id) {
+            let _ = c.map.free_colors(slot, 0, &[pixel]);
+        }
+        if self.installed == id {
+            self.colormap_shown();
+        }
     }
 
     pub fn alloc_color(&mut self, ctx: &Ctx, r: &mut Reader) -> Answer {

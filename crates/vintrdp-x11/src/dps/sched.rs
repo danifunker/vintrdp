@@ -5,7 +5,7 @@
 //! notice when it may go on (mod.rs). And the view clip: a path in the
 //! drawable's pixels, made a region by its fill rule.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::region::{Box, Region};
 
@@ -29,14 +29,20 @@ pub struct Lock {
     pub owner: Option<u32>,
     /// Contexts waiting for it, first come first served.
     pub waiting: VecDeque<u32>,
+    /// The space it was made in (its VM's, in DPS).
+    pub creator: u32,
 }
 
 #[derive(Default)]
 pub struct Sched {
     pub locks: HashMap<u32, Lock>,
-    /// Each condition's waiters, and the lock each gets back.
-    pub conditions: HashMap<u32, Vec<(u32, u32)>>,
+    /// Each condition's waiters, and the lock each gets back; its space.
+    pub conditions: HashMap<u32, (Vec<(u32, u32)>, u32)>,
     next: u32,
+    /// Contexts back from wait, in a lock's queue to get it again.
+    rewaking: HashSet<u32>,
+    /// What those get with the lock instead of going on (an interrupt).
+    pending: HashMap<u32, String>,
 }
 
 /// What a context is told, when it may go on: PostScript run where its
@@ -46,16 +52,23 @@ pub type Answers = Vec<(u32, String)>;
 pub const INVALIDCONTEXT: &str = "/invalidcontext vintrdp_error";
 
 impl Sched {
-    pub fn new_lock(&mut self) -> u32 {
+    pub fn new_lock(&mut self, creator: u32) -> u32 {
         self.next += 1;
-        self.locks.insert(self.next, Lock::default());
+        self.locks.insert(self.next, Lock { creator, ..Default::default() });
         self.next
     }
 
-    pub fn new_condition(&mut self) -> u32 {
+    pub fn new_condition(&mut self, creator: u32) -> u32 {
         self.next += 1;
-        self.conditions.insert(self.next, Vec::new());
+        self.conditions.insert(self.next, (Vec::new(), creator));
         self.next
+    }
+
+    /// The locks and conditions made in these spaces (gone, or none of
+    /// their contexts running), those no one holds or waits on.
+    pub fn free_made_by(&mut self, creators: &[u32]) {
+        self.locks.retain(|_, l| !(creators.contains(&l.creator) && l.owner.is_none() && l.waiting.is_empty()));
+        self.conditions.retain(|_, c| !(creators.contains(&c.1) && c.0.is_empty()));
     }
 
     /// `who` asks for a lock: given it now, or when it's free.
@@ -89,7 +102,8 @@ impl Sched {
         if l.owner.is_none() {
             if let Some(next) = l.waiting.pop_front() {
                 l.owner = Some(next);
-                out.push((next, String::new()));
+                self.rewaking.remove(&next);
+                out.push((next, self.pending.remove(&next).unwrap_or_default()));
             }
         }
     }
@@ -102,7 +116,7 @@ impl Sched {
         if !held {
             return out.push((who, INVALIDCONTEXT.into()));
         }
-        c.push((who, lock));
+        c.0.push((who, lock));
         self.locks.get_mut(&lock).unwrap().owner = None;
         self.grant(lock, out);
     }
@@ -111,22 +125,52 @@ impl Sched {
     /// its lock again.
     pub fn notify(&mut self, who: u32, condition: u32, out: &mut Answers) {
         let Some(c) = self.conditions.get_mut(&condition) else { return out.push((who, INVALIDCONTEXT.into())) };
-        let woken = std::mem::take(c);
+        let woken = std::mem::take(&mut c.0);
         out.push((who, String::new()));
         for (w, lock) in woken {
             if let Some(l) = self.locks.get_mut(&lock) {
                 l.waiting.push_back(w);
+                self.rewaking.insert(w);
             }
             self.grant(lock, out);
         }
+    }
+
+    /// `who`, blocked here, is interrupted: told `text` at once, but out of
+    /// a wait only once it has the lock again, as wait always takes it
+    /// back (so monitor can give it up). Whether it was told now.
+    pub fn interrupt(&mut self, who: u32, text: String, out: &mut Answers) -> bool {
+        let waited = self.conditions.values_mut().find_map(|c| {
+            let i = c.0.iter().position(|w| w.0 == who)?;
+            Some(c.0.remove(i).1)
+        });
+        if let Some(lock) = waited {
+            if let Some(l) = self.locks.get_mut(&lock) {
+                l.waiting.push_back(who);
+                self.rewaking.insert(who);
+            }
+        }
+        if self.rewaking.contains(&who) {
+            self.pending.insert(who, text);
+            let locks: Vec<u32> = self.locks.iter().filter(|l| l.1.waiting.contains(&who)).map(|l| *l.0).collect();
+            for l in locks {
+                self.grant(l, out);
+            }
+            return out.iter().any(|a| a.0 == who);
+        }
+        self.forget(who, false, out);
+        out.push((who, text));
+        true
     }
 
     /// A context that waited on something stops waiting (interrupted, or
     /// gone); one that's gone gives up the locks it held.
     pub fn forget(&mut self, who: u32, gone: bool, out: &mut Answers) {
         for c in self.conditions.values_mut() {
-            c.retain(|w| w.0 != who);
+            c.0.retain(|w| w.0 != who);
         }
+        self.rewaking.remove(&who);
+        self.pending.remove(&who);
         let mut free = Vec::new();
         for (&id, l) in self.locks.iter_mut() {
             l.waiting.retain(|&w| w != who);
@@ -219,7 +263,7 @@ mod tests {
     #[test]
     fn locks_and_conditions() {
         let mut s = Sched::default();
-        let (l, c) = (s.new_lock(), s.new_condition());
+        let (l, c) = (s.new_lock(1), s.new_condition(1));
         assert_eq!(object_id(&lock_name(l), "lock"), Some(l));
         assert_eq!(object_id(&condition_name(c), "condition"), Some(c));
         assert_eq!(object_id(&lock_name(l), "condition"), None);
@@ -250,6 +294,50 @@ mod tests {
         s.acquire(3, l, &mut out);
         s.forget(1, true, &mut out);
         assert_eq!(answers(&out), [(3, "")]);
+        out.clear();
+        // Its maker gone, a lock someone holds stays; then it's freed.
+        s.free_made_by(&[1]);
+        assert!(s.locks.contains_key(&l) && !s.conditions.contains_key(&c));
+        s.release(3, l, &mut out);
+        s.free_made_by(&[1]);
+        assert!(s.locks.is_empty());
+    }
+
+    /// An interrupt in wait gets the lock back first; in acquire, none.
+    #[test]
+    fn interrupts() {
+        let mut s = Sched::default();
+        let (l, c) = (s.new_lock(1), s.new_condition(1));
+        let mut out = Answers::new();
+        s.acquire(1, l, &mut out);
+        s.wait(1, l, c, &mut out);
+        s.acquire(2, l, &mut out);
+        assert_eq!(answers(&out), [(1, ""), (2, "")]);
+        out.clear();
+        // 2 has the lock: 1 is told once 2 lets it go.
+        assert!(!s.interrupt(1, "int".into(), &mut out));
+        assert!(out.is_empty());
+        s.release(2, l, &mut out);
+        assert_eq!(answers(&out), [(2, ""), (1, "int")]);
+        assert_eq!(s.locks[&l].owner, Some(1));
+        out.clear();
+        // Woken by notify, waiting for the lock: the same.
+        s.wait(1, l, c, &mut out);
+        s.acquire(2, l, &mut out);
+        s.notify(2, c, &mut out);
+        out.clear();
+        assert!(!s.interrupt(1, "int".into(), &mut out));
+        s.release(2, l, &mut out);
+        assert_eq!(answers(&out), [(2, ""), (1, "int")]);
+        out.clear();
+        // Interrupted in acquire: out of the queue, without the lock.
+        s.acquire(3, l, &mut out);
+        assert!(s.interrupt(3, "int".into(), &mut out));
+        assert_eq!(answers(&out), [(3, "int")]);
+        out.clear();
+        s.release(1, l, &mut out);
+        assert_eq!(answers(&out), [(1, "")]);
+        assert_eq!(s.locks[&l].owner, None);
     }
 
     #[test]
