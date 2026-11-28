@@ -103,8 +103,14 @@ fn x_client_auth(server: &Server, name: Vec<u8>, data: Vec<u8>) -> Result<RustCo
 
 /// One session's exchange, from the manager's side: the display and session.
 fn manage(m: &UdpSocket, session: u32, cookie: &[u8]) -> (u16, SocketAddr) {
+    manage_after(m, session, cookie, || {})
+}
+
+/// The same, `queried` run once the Query has come.
+fn manage_after(m: &UdpSocket, session: u32, cookie: &[u8], queried: impl FnOnce()) -> (u16, SocketAddr) {
     let (op, body, display_at) = recv(m);
     assert_eq!((op, body), (2, vec![0]), "Query, with no authentication names");
+    queried();
     let mut w = Vec::new();
     array8(&mut w, b"");
     array8(&mut w, b"testhost");
@@ -150,10 +156,11 @@ fn a_session_its_cookie_and_the_reset() {
     assert!(log.0.lock().unwrap().iter().any(|l| l == "managed testhost"));
 
     // The session's last client goes: the server resets and asks again,
-    // and the new session's cookie is the one that counts.
+    // the old cookie let in no more, and the new session's cookie is the
+    // one that counts.
     drop(c);
     let cookie2 = [9u8; 16];
-    manage(&m, 2, &cookie2);
+    manage_after(&m, 2, &cookie2, || assert!(x_client(&server, Some(&cookie)).is_err()));
     assert!(x_client(&server, Some(&cookie)).is_err());
     let c = x_client(&server, Some(&cookie2)).unwrap();
     drop(c);
