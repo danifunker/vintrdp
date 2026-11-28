@@ -456,6 +456,29 @@ fn render_pseudocolor_matches_xvfb() {
     compare("pseudocolor8", &run8(&xc), &run8(&oc), W as usize);
 }
 
+/// A colour AllocColor gives a new cell is that pixel's colour in the
+/// indexed format, as StoreColors makes it (X.org's FindColor stores the
+/// cell). Not against Xvfb: its vfbStoreColors replaces RENDER's wrapper,
+/// so there neither updates the format.
+#[test]
+fn render_pseudocolor_alloc_color() {
+    let (_server, c) = ours(vintrdp_x11::RootVisual::PseudoColor8);
+    let f = formats(&c);
+    let s = &c.setup().roots[0];
+    let (root, vis, cmap) = (s.root, s.root_visual, s.default_colormap);
+    let fl = c.render_query_pict_formats().unwrap().reply().unwrap();
+    let fmt = fl.screens[0].depths.iter().flat_map(|d| &d.visuals).find(|v| v.visual == vis).unwrap().format;
+    let a = c.alloc_color(cmap, 0x1234, 0x9876, 0xcdef).unwrap().reply().unwrap();
+    let cells = c.alloc_color_cells(false, cmap, 1, 0).unwrap().reply().unwrap();
+    c.store_colors(cmap, &[Coloritem { pixel: cells.pixels[0], red: 0x4444, green: 0x5555, blue: 0x6666, flags: ColorFlag::RED | ColorFlag::GREEN | ColorFlag::BLUE }]).unwrap();
+    let (_p, src) = picture(&c, root, 8, fmt, 2, 1, |x, _| [a.pixel, cells.pixels[0]][x as usize]);
+    let (pm, dst) = picture(&c, root, 32, f.argb, 2, 1, |_, _| 0);
+    c.render_composite(PictOp::SRC, src, x11rb::NONE, dst, 0, 0, 0, 0, 0, 0, 2, 1).unwrap();
+    no_errors(&c, "alloc");
+    let want = 0xff00_0000 | (a.red as u32 >> 8) << 16 | (a.green as u32 >> 8) << 8 | a.blue as u32 >> 8;
+    assert_eq!(image(&c, pm, 32, 2, 1), [want, 0xff44_5566]);
+}
+
 /// The formats, filters, index values and errors clients see.
 fn behaviour(c: &RustConnection) -> Vec<String> {
     let mut log = Vec::new();

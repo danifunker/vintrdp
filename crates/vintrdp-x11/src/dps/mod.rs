@@ -982,7 +982,10 @@ impl State {
         let (r16, g16, b16) = (v16(r), v16(g), v16(b));
         let Some(pixel) = self.alloc_exact(slot, colormap, r16, g16, b16) else { return false };
         let rgb = (r16 as u32 >> 8) << 16 | (g16 as u32 >> 8) << 8 | b16 as u32 >> 8;
-        self.dps.contexts.get_mut(&key).unwrap().actual.insert(rgb, pixel);
+        // The same colour again: the earlier cell's reference goes back.
+        if let Some(old) = self.dps.contexts.get_mut(&key).unwrap().actual.insert(rgb, pixel) {
+            self.free_pixel(slot, colormap, old);
+        }
         true
     }
 
