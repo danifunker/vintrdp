@@ -274,6 +274,43 @@ fn keyboard_grab_after_pointer_grab_with_the_press_time() {
     assert_eq!(older.status, GrabStatus::INVALID_TIME);
 }
 
+/// The implicit grab a press starts has the press's own time: a GrabPointer
+/// with it succeeds, and after the release the pointer's last-grab-time is
+/// the press's, so an older grab is refused.
+#[test]
+fn implicit_grab_has_the_press_time() {
+    use vintrdp_x11::InputEvent;
+    use x11rb::protocol::xproto::{CreateWindowAux, EventMask, GrabMode, GrabStatus, WindowClass};
+    use x11rb::protocol::Event;
+    let (server, _) = server();
+    let c = connect(&server);
+    let root = c.setup().roots[0].root;
+    let w = c.generate_id().unwrap();
+    let aux = CreateWindowAux::new().event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE);
+    c.create_window(24, w, root, 10, 10, 100, 100, 0, WindowClass::INPUT_OUTPUT, 0, &aux).unwrap();
+    c.map_window(w).unwrap();
+    c.get_input_focus().unwrap().reply().unwrap();
+    server.input(InputEvent::Motion { x: 50, y: 50 });
+    let mut wait = |release: bool| loop {
+        match c.wait_for_event().unwrap() {
+            Event::ButtonPress(e) if !release => break e.time,
+            Event::ButtonRelease(e) if release => break e.time,
+            _ => continue,
+        }
+    };
+    server.input(InputEvent::Button { button: 1, down: true });
+    let press = wait(false);
+    server.input(InputEvent::Button { button: 1, down: false });
+    wait(true);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(press > 1);
+    let mask = EventMask::BUTTON_RELEASE;
+    let older = c.grab_pointer(false, w, mask, GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, x11rb::NONE, press - 1).unwrap().reply().unwrap();
+    assert_eq!(older.status, GrabStatus::INVALID_TIME);
+    let g = c.grab_pointer(false, w, mask, GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, x11rb::NONE, press).unwrap().reply().unwrap();
+    assert_eq!(g.status, GrabStatus::SUCCESS);
+}
+
 /// An animated cursor's frame delay is the client's: one of 49 days, reaching
 /// back before the server's clock began, doesn't bring the server down.
 #[test]

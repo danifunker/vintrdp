@@ -450,7 +450,19 @@ impl State {
 
     /// The server's time, in milliseconds.
     pub fn now(&self) -> u32 {
-        (self.start.elapsed().as_millis() as u32).max(1)
+        (self.clock() as u32).max(1)
+    }
+
+    /// The server's time that doesn't wrap (X.org's TimeStamp, months and
+    /// milliseconds): an input event's own, while it's processed.
+    pub fn clock(&self) -> u64 {
+        self.input.stamp.unwrap_or_else(|| self.start.elapsed().as_millis() as u64)
+    }
+
+    /// A client's time on that clock, as X.org's ClientTimeToServerTime:
+    /// the one within half the 32-bit range of now (negative: before we began).
+    pub fn client_time(&self, t: u32) -> i64 {
+        client_time(self.clock(), t)
     }
 
     pub fn damage(&mut self, b: Area) {
@@ -1388,6 +1400,13 @@ pub(crate) fn setup_failed(order: Order, reason: &str) -> Vec<u8> {
     w.buf
 }
 
+fn client_time(now: u64, t: u32) -> i64 {
+    if t == 0 {
+        return now as i64;
+    }
+    now as i64 + t.wrapping_sub(now as u32) as i32 as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1572,5 +1591,19 @@ mod tests {
         let mut listed: Vec<u8> = list.split("` (").skip(1).map(|s| s[..s.find(')').unwrap()].parse().unwrap()).collect();
         listed.sort_unstable();
         assert_eq!(listed, missing, "STUBS.md's request list and the dispatcher differ");
+    }
+
+    #[test]
+    fn client_times_across_the_wrap() {
+        let wrap = 1u64 << 32;
+        // Just after the 32-bit clock wrapped: a time from just before is
+        // earlier, not 49 days ahead.
+        assert_eq!(client_time(wrap + 5, 0xffff_fff0), wrap as i64 - 16);
+        assert_eq!(client_time(wrap + 5, 3), wrap as i64 + 3);
+        // Just before: one just after the wrap is later.
+        assert_eq!(client_time(wrap - 5, 2), wrap as i64 + 2);
+        assert_eq!(client_time(1000, 0), 1000);
+        // Before the server began.
+        assert!(client_time(1000, 0xffff_0000) < 0);
     }
 }

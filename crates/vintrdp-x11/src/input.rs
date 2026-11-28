@@ -39,7 +39,7 @@ pub struct Grab {
     pub keyboard_sync: bool,
     pub confine_to: u32,
     pub cursor: Option<Rc<Cursor>>,
-    pub time: u32,
+    pub time: u64,
     /// Ends when the buttons (or the key) that started it are released.
     pub passive: bool,
     /// The key of a passive key grab.
@@ -77,10 +77,14 @@ pub struct Input {
     pub sprite: u32,
     pub focus: u32,
     pub focus_revert: u8,
-    pub focus_time: u32,
+    /// On the clock that doesn't wrap (State::clock), as the grabs' times.
+    pub focus_time: u64,
     /// Each device's last-grab-time, as X keeps them: the time of its latest grab.
-    pub pointer_grab_time: u32,
-    pub keyboard_grab_time: u32,
+    pub pointer_grab_time: u64,
+    pub keyboard_grab_time: u64,
+    /// The time of the input event being processed, so its events and the
+    /// grab it starts share one.
+    pub stamp: Option<u64>,
     pub pointer_grab: Option<Grab>,
     pub keyboard_grab: Option<Grab>,
     /// Frozen by the device's own grab (Sync mode, until AllowEvents)...
@@ -116,6 +120,7 @@ impl Default for Input {
             focus_time: 0,
             pointer_grab_time: 0,
             keyboard_grab_time: 0,
+            stamp: None,
             pointer_grab: None,
             keyboard_grab: None,
             pointer_frozen: false,
@@ -352,6 +357,13 @@ impl State {
     /// One event; `below` replays it as if grabs at that window and above
     /// weren't there (AllowEvents Replay).
     fn process(&mut self, ev: InputEvent, below: Option<u32>) {
+        let outer = self.input.stamp;
+        self.input.stamp = Some(self.clock());
+        self.process_now(ev, below);
+        self.input.stamp = outer;
+    }
+
+    fn process_now(&mut self, ev: InputEvent, below: Option<u32>) {
         match ev {
             InputEvent::Motion { x, y } => {
                 let (mut x, mut y) = (x.clamp(0, self.width as i32 - 1), y.clamp(0, self.height as i32 - 1));
@@ -392,11 +404,12 @@ impl State {
                                 keyboard_sync: false,
                                 confine_to: 0,
                                 cursor: None,
-                                time: self.time(),
+                                time: self.clock(),
                                 passive: true,
                                 key: 0,
                                 activating: None,
                             });
+                            self.input.pointer_grab_time = self.clock();
                         }
                         return;
                     }
@@ -676,7 +689,7 @@ impl State {
             keyboard_sync: g.keyboard_sync,
             confine_to: g.confine_to,
             cursor: g.cursor.clone(),
-            time: self.time(),
+            time: self.clock(),
             passive: true,
             key,
             activating: Some(*ev),
@@ -1054,14 +1067,14 @@ impl State {
     }
 
     /// A request's time: CurrentTime (0) is now; one before `last` or after
-    /// now doesn't count.
-    fn valid_time(&self, t: u32, last: u32) -> Option<u32> {
-        let now = self.time();
-        match t {
-            0 => Some(now),
-            t if t < last || t > now => None,
-            t => Some(t),
+    /// now doesn't count. Compared as X.org's CompareTimeStamps, so the
+    /// 32-bit clock wrapping (every 49.7 days) doesn't matter.
+    fn valid_time(&self, t: u32, last: u64) -> Option<u64> {
+        let t = self.client_time(t);
+        if t < last as i64 || t > self.clock() as i64 {
+            return None;
         }
+        Some(t as u64)
     }
 
     // The requests.
@@ -1123,7 +1136,7 @@ impl State {
     /// GrabPointer and GrabKeyboard's checks: the reply status, or None if fine.
     /// `last`: the device's last-grab-time. A pointer grab doesn't make a keyboard grab
     /// with the same event's time invalid (Motif's window manager grabs both to move a window).
-    fn grab_status(&self, ctx: &Ctx, window: u32, confine: u32, time: u32, existing: &Option<Grab>, last: u32, other_frozen: bool) -> Result<Option<u8>, XError> {
+    fn grab_status(&self, ctx: &Ctx, window: u32, confine: u32, time: u32, existing: &Option<Grab>, last: u64, other_frozen: bool) -> Result<Option<u8>, XError> {
         // In X.org's order: AlreadyGrabbed, NotViewable, InvalidTime, Frozen.
         let w = self.win(window)?;
         let confine_ok = confine == 0 || self.win(confine)?.viewable;
@@ -1328,7 +1341,7 @@ impl State {
         let mine = |g: &Option<Grab>| g.as_ref().filter(|g| g.slot == ctx.slot).map(|g| (g.time, g.window, g.activating));
         let pointer = mine(&self.input.pointer_grab);
         let keyboard = mine(&self.input.keyboard_grab);
-        let ok = |s: &Self, g: Option<(u32, u32, Option<InputEvent>)>| g.is_some_and(|g| s.valid_time(time, g.0).is_some());
+        let ok = |s: &Self, g: Option<(u64, u32, Option<InputEvent>)>| g.is_some_and(|g| s.valid_time(time, g.0).is_some());
         let (p_ok, k_ok) = (ok(self, pointer), ok(self, keyboard));
         // The pointer is held by this client's keyboard grab, and the other way.
         let p_synced = k_ok && self.input.pointer_held;
