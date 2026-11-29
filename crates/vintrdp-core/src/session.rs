@@ -138,42 +138,42 @@ impl Shared {
     }
 
     pub fn take_clipboard_change(&self) -> bool {
-        let mut c = self.clipboard.lock().unwrap();
+        let mut c = lock(&self.clipboard);
         c.ready && std::mem::take(&mut c.changed)
     }
 
     pub fn clipboard_ready(&self) {
-        let mut c = self.clipboard.lock().unwrap();
+        let mut c = lock(&self.clipboard);
         c.ready = true;
         c.changed = false;
     }
 
     pub fn clipboard_text(&self) -> String {
-        self.clipboard.lock().unwrap().text.clone()
+        lock(&self.clipboard).text.clone()
     }
 
     pub fn clipboard_files(&self) -> Vec<String> {
-        self.clipboard.lock().unwrap().files.clone()
+        lock(&self.clipboard).files.clone()
     }
 
     pub fn clipboard_format(&self) -> u32 {
-        self.clipboard.lock().unwrap().format
+        lock(&self.clipboard).format
     }
 
     pub fn set_clipboard_format(&self, format: u32) {
-        self.clipboard.lock().unwrap().format = format;
+        lock(&self.clipboard).format = format;
     }
 
     /// The server's clipboard holds files now, not the text we knew.
     pub fn note_remote_files(&self) {
-        let mut c = self.clipboard.lock().unwrap();
+        let mut c = lock(&self.clipboard);
         c.text.clear();
         c.files.clear();
     }
 
     /// Record text from the server. False if it's what we already have.
     pub fn note_remote_clipboard(&self, text: &str) -> bool {
-        let mut c = self.clipboard.lock().unwrap();
+        let mut c = lock(&self.clipboard);
         let new = c.text != text;
         c.text = text.to_string();
         new
@@ -185,7 +185,7 @@ impl Shared {
     }
 
     pub fn take_input(&self) -> Vec<Input> {
-        std::mem::take(&mut *self.input.lock().unwrap())
+        std::mem::take(&mut *lock(&self.input))
     }
 
     pub fn quit_requested(&self) -> bool {
@@ -224,12 +224,22 @@ impl Session {
                 Protocol::X11 => "x11",
             }.into())
             .spawn(move || {
-                let outcome = match protocol {
+                // A bug in one session ends that session, not the app: a
+                // front-end may be running several.
+                let run = std::panic::AssertUnwindSafe(|| match protocol {
                     Protocol::Rdp => crate::rdp::run(&sh, rx),
                     Protocol::Vnc => crate::vnc::run(&sh, rx),
                     Protocol::X11 => crate::x11::run(&sh, rx),
-                };
-                *sh.outcome.lock().unwrap() = Some(outcome.clone());
+                });
+                let outcome = std::panic::catch_unwind(run).unwrap_or_else(|panic| {
+                    let what = panic
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_default();
+                    Outcome { code: 1, message: format!("vintrdp hit an internal error and closed this session. {what}").trim().to_string(), user_quit: false }
+                });
+                *lock(&sh.outcome) = Some(outcome.clone());
                 sh.frontend.notify(Event::Ended(outcome));
             })
             .map_err(|e| e.to_string())?;
@@ -243,21 +253,21 @@ impl Session {
     /// Read the framebuffer: `(width, height, pixels)` with pixels as
     /// `0x00RRGGBB`, row-major. `None` before the session window exists.
     pub fn with_framebuffer<R>(&self, f: impl FnOnce(usize, usize, &[u32]) -> R) -> Option<R> {
-        let screen = self.shared.screen.lock().unwrap();
+        let screen = lock(&self.shared.screen);
         screen.surface.as_ref().map(|s| f(s.width, s.height, &s.px))
     }
 
     pub fn cursor(&self) -> CursorShape {
-        self.shared.screen.lock().unwrap().cursor.clone()
+        lock(&self.shared.screen).cursor.clone()
     }
 
     pub fn outcome(&self) -> Option<Outcome> {
-        self.shared.outcome.lock().unwrap().clone()
+        lock(&self.shared.outcome).clone()
     }
 
     fn push(&self, events: impl IntoIterator<Item = Input>) {
         let events: Vec<Input> = events.into_iter().collect();
-        self.shared.input.lock().unwrap().extend(events);
+        lock(&self.shared.input).extend(events);
         self.shared.wake();
     }
 
@@ -293,13 +303,13 @@ impl Session {
     /// True once the server has opened the clipboard and there's a transfer
     /// drive, which is what it takes to send files.
     pub fn can_send_files(&self) -> bool {
-        self.shared.config.transfer.is_some() && self.shared.clipboard.lock().unwrap().ready
+        self.shared.config.transfer.is_some() && lock(&self.shared.clipboard).ready
     }
 
     /// Put files on the server's clipboard, ready to paste. `paths` are on the
     /// transfer drive, as `C:\\...`.
     pub fn set_clipboard_files(&self, paths: Vec<String>) {
-        let mut c = self.shared.clipboard.lock().unwrap();
+        let mut c = lock(&self.shared.clipboard);
         c.files = paths;
         c.changed = true;
         drop(c);
@@ -322,7 +332,7 @@ impl Session {
     /// session window gets focus; unchanged text costs nothing.
     pub fn set_clipboard(&self, text: &str) {
         let text = text.replace("\r\n", "\n");
-        let mut c = self.shared.clipboard.lock().unwrap();
+        let mut c = lock(&self.shared.clipboard);
         if c.text != text {
             c.text = text;
             c.files.clear();
@@ -371,6 +381,12 @@ impl Session {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// Lock `m` even if a session thread panicked while holding it: the data is
+/// plain state, and the front-end's thread must keep working.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// VINTRDP_TRACE_INPUT=1 logs every input event sent to the server.

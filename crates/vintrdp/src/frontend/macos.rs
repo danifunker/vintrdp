@@ -8,14 +8,14 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBeep,
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSBeep,
     NSButton, NSControlStateValueOff, NSControlStateValueOn, NSCursor, NSEvent, NSEventModifierFlags,
     NSBorderType, NSGraphicsContext, NSGridCellPlacement, NSGridRowAlignment, NSGridView, NSImage, NSMenu, NSMenuItem, NSPopUpButton, NSResponder, NSScreen,
     NSScrollView, NSSecureTextField, NSSlider, NSStackView, NSImageView, NSColor, NSBezierPath, NSTextAlignment, NSLineBreakMode, NSTextFieldDelegate, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardWriting, NSPasteboardTypeString, NSDragOperation, NSDraggingInfo, NSImageScaling,  NSControlTextEditingDelegate, NSTextField, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
@@ -42,6 +42,10 @@ pub fn run(config: Option<Config>) -> i32 {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     install_menu(&app, mtm);
+    // The delegate is weak in AppKit; this one lives until exit.
+    let delegate: Retained<AppDelegate> = unsafe { msg_send![AppDelegate::alloc(mtm), init] };
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    std::mem::forget(delegate);
     if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(launch::APP_ICON)) {
         // SAFETY: setting the Dock icon to a valid image.
         unsafe { app.setApplicationIconImage(Some(&icon)) };
@@ -57,31 +61,41 @@ pub fn run(config: Option<Config>) -> i32 {
     0
 }
 
-/// Sessions started from the connection manager go back to it when they end.
-static BACK_TO_MANAGER: AtomicBool = AtomicBool::new(false);
+// ---------------------------------------------------------------------------
+// Sessions: one app, any number of session windows, each with its own
+// Session. The connection manager stays open beside them.
 
-/// Leave the app (after a session), reopening the connection manager if the
-/// session came from it. rdesktop's core is one session per process, so the
-/// manager comes back as a fresh process.
-fn finish(code: i32) -> ! {
-    if BACK_TO_MANAGER.load(Ordering::Relaxed) {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).spawn();
-        }
-    }
-    std::process::exit(code);
+thread_local! {
+    /// The open session windows, in the order they were opened. A window
+    /// leaves the list once it has closed and its session has finished.
+    static SESSIONS: RefCell<Vec<SessionWindow>> = const { RefCell::new(Vec::new()) };
+    /// Where the next session window goes, so they don't stack exactly.
+    static CASCADE: Cell<NSPoint> = const { Cell::new(NSPoint::new(0.0, 0.0)) };
 }
 
-/// The saved connection a session belongs to, for its tile thumbnail.
-static THUMBNAIL_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+struct SessionWindow {
+    id: u64,
+    window: Retained<NSWindow>,
+    view: Retained<RdpView>,
+}
+
+/// The session window `id`, if it's still open.
+fn find_session(id: u64) -> Option<(Retained<NSWindow>, Retained<RdpView>)> {
+    SESSIONS.with(|s| s.borrow().iter().find(|w| w.id == id).map(|w| (w.window.clone(), w.view.clone())))
+}
+
+fn session_views() -> Vec<Retained<RdpView>> {
+    SESSIONS.with(|s| s.borrow().iter().map(|w| w.view.clone()).collect())
+}
 
 /// Save the current screen as the connection's tile picture. `background`
 /// encodes on another thread (used while the session runs).
 fn save_thumbnail(view: &RdpView, background: bool) {
-    let (Some(id), Some(session)) = (THUMBNAIL_ID.get(), view.ivars().session.get()) else { return };
+    let Some(id) = view.ivars().saved_id.borrow().clone() else { return };
+    let Some(session) = view.ivars().session.get() else { return };
     let Some((w, h, px)) = session.with_framebuffer(|w, h, px| (w, h, px.to_vec())) else { return };
     let work = move || {
-        if let Err(e) = launch::save_thumbnail(id, w, h, &px) {
+        if let Err(e) = launch::save_thumbnail(&id, w, h, &px) {
             eprintln!("vintrdp: could not save thumbnail: {e}");
         }
     };
@@ -92,69 +106,97 @@ fn save_thumbnail(view: &RdpView, background: bool) {
     }
 }
 
-/// `saved_id` names the saved connection (for its thumbnail), if any.
+/// Connect in a new window. `saved_id` names the saved connection (for its
+/// tile picture), if the manager started it. The window appears once the
+/// server sends its first screen; until then the manager says "Connecting".
 fn start_session(mtm: MainThreadMarker, config: Config, saved_id: Option<String>) {
-    BACK_TO_MANAGER.store(saved_id.is_some(), Ordering::Relaxed);
-    if let Some(id) = saved_id {
-        let _ = THUMBNAIL_ID.set(id);
-    }
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let view = RdpView::new(mtm, NSSize::new(config.width as f64, config.height as f64));
+    view.ivars().id.set(id);
+    view.ivars().saved_id.replace(saved_id);
+    let title = config.window_title();
+    view.ivars().title.replace(title.strip_suffix(" - vintrdp").unwrap_or(&title).to_string());
     let window = make_window(mtm, &view, &config);
-    quit_closes(&window, "Disconnect and Quit");
-    // Coming from the manager, its window has just closed: make sure the
-    // session window is the key window so it gets the keyboard.
-    NSApplication::sharedApplication(mtm).activate();
-    window.makeKeyAndOrderFront(None);
-    window.makeFirstResponder(Some(&view));
-    UI.with(|ui| ui.set(Ui { window, view: view.clone() }).ok());
+    SESSIONS.with(|s| s.borrow_mut().push(SessionWindow { id, window, view: view.clone() }));
+    update_manager_status();
 
     let screen = NSScreen::mainScreen(mtm).map(|s| s.visibleFrame().size).unwrap_or(NSSize::new(1440.0, 900.0));
-    let frontend = Arc::new(MacFrontend { screen: (screen.width as u32, screen.height as u32) });
+    let frontend = Arc::new(MacFrontend { id, screen: (screen.width as u32, screen.height as u32), redraw_queued: view.ivars().redraw_queued.clone() });
     match Session::start(config, frontend) {
         Ok(session) => {
             let _ = view.ivars().session.set(session);
-            view.sync_locks(NSEvent::modifierFlags_class());
         }
         Err(e) => {
             alert(mtm, "Could not start the session", &e);
-            finish(1);
+            view.finish_session();
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Main-thread state and event delivery
-
-struct Ui {
-    window: Retained<NSWindow>,
-    view: Retained<RdpView>,
+/// The server sent its first screen: show the window, and tuck the manager
+/// away in the Dock if this session came from it.
+fn session_connected(window: &NSWindow, view: &RdpView) {
+    let mtm = MainThreadMarker::from(view);
+    view.ivars().connected.set(true);
+    window.center();
+    CASCADE.set(window.cascadeTopLeftFromPoint(CASCADE.get()));
+    NSApplication::sharedApplication(mtm).activate();
+    window.makeKeyAndOrderFront(None);
+    window.makeFirstResponder(Some(view));
+    view.sync_locks(NSEvent::modifierFlags_class());
+    if view.ivars().saved_id.borrow().is_some() {
+        with_manager(|m| {
+            let w = m.window();
+            if w.isVisible() && !w.isMiniaturized() {
+                w.miniaturize(None);
+            }
+        });
+    }
+    update_manager_status();
 }
 
-thread_local! {
-    static UI: OnceCell<Ui> = const { OnceCell::new() };
-}
-
-fn with_ui(f: impl FnOnce(&Ui)) {
-    UI.with(|ui| {
-        if let Some(ui) = ui.get() {
-            f(ui)
+/// A session's window has closed and its session has finished (`code` is
+/// its exit status). With none left, the manager comes back; started from
+/// the command line with no manager, the app exits.
+fn session_gone(id: u64, code: i32) {
+    let mtm = MainThreadMarker::new().unwrap();
+    SESSIONS.with(|s| s.borrow_mut().retain(|w| w.id != id));
+    update_manager_status();
+    if SESSIONS.with(|s| s.borrow().is_empty()) {
+        if MANAGER.with(|m| m.get().is_some()) {
+            show_manager_window(mtm);
+        } else {
+            std::process::exit(code);
         }
-    });
+    }
 }
 
-/// Set while a redraw is queued, so a burst of updates costs one dispatch.
-static REDRAW_QUEUED: AtomicBool = AtomicBool::new(false);
+/// The manager's subtitle lists the sessions still connecting.
+fn update_manager_status() {
+    let connecting: Vec<String> = session_views()
+        .iter()
+        .filter(|v| !v.ivars().connected.get() && !v.ivars().closed.get())
+        .map(|v| v.ivars().title.borrow().clone())
+        .collect();
+    let text = if connecting.is_empty() { String::new() } else { format!("Connecting to {}\u{2026}", connecting.join(", ")) };
+    with_manager(|m| m.window().setSubtitle(&NSString::from_str(&text)));
+}
 
 struct MacFrontend {
+    id: u64,
     screen: (u32, u32),
+    /// Set while a redraw is queued, so a burst of updates costs one dispatch.
+    redraw_queued: Arc<AtomicBool>,
 }
 
 impl Frontend for MacFrontend {
     fn notify(&self, event: Event) {
-        if matches!(event, Event::Updated) && REDRAW_QUEUED.swap(true, Ordering::AcqRel) {
+        if matches!(event, Event::Updated) && self.redraw_queued.swap(true, Ordering::AcqRel) {
             return;
         }
-        DispatchQueue::main().exec_async(move || handle_event(event));
+        let id = self.id;
+        DispatchQueue::main().exec_async(move || handle_event(id, event));
     }
 
     fn screen_size(&self) -> (u32, u32) {
@@ -177,34 +219,38 @@ impl Frontend for MacFrontend {
     }
 }
 
-fn handle_event(event: Event) {
+fn handle_event(id: u64, event: Event) {
     let mtm = MainThreadMarker::new().unwrap();
-    with_ui(|ui| match event {
+    // Events still on their way from a session whose window has gone.
+    let Some((window, view)) = find_session(id) else { return };
+    match event {
         Event::Resized { width, height } => {
             let size = NSSize::new(width as f64, height as f64);
-            ui.window.setContentSize(size);
-            ui.window.setContentAspectRatio(size);
-            ui.window.center();
-            ui.view.setNeedsDisplay(true);
+            window.setContentSize(size);
+            window.setContentAspectRatio(size);
+            if !view.ivars().connected.get() && !view.ivars().closed.get() {
+                session_connected(&window, &view);
+            }
+            view.setNeedsDisplay(true);
         }
         Event::Updated => {
-            REDRAW_QUEUED.store(false, Ordering::Release);
-            ui.view.setNeedsDisplay(true);
+            view.ivars().redraw_queued.store(false, Ordering::Release);
+            view.setNeedsDisplay(true);
             // Refresh the tile picture now and then, so a dropped connection
             // still leaves a recent one.
-            thread_local!(static LAST: Cell<Option<std::time::Instant>> = const { Cell::new(None) });
-            if LAST.get().is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
-                LAST.set(Some(std::time::Instant::now()));
-                save_thumbnail(&ui.view, true);
+            let last = view.ivars().last_thumbnail.get();
+            if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
+                view.ivars().last_thumbnail.set(Some(Instant::now()));
+                save_thumbnail(&view, true);
             }
         }
         Event::Cursor => {
-            if let Some(session) = ui.view.ivars().session.get() {
-                ui.view.ivars().cursor.replace(Some(make_cursor(&session.cursor())));
-                ui.window.invalidateCursorRectsForView(&ui.view);
+            if let Some(session) = view.ivars().session.get() {
+                view.ivars().cursor.replace(Some(make_cursor(&session.cursor())));
+                window.invalidateCursorRectsForView(&view);
             }
         }
-        Event::Title(t) => ui.window.setTitle(&NSString::from_str(&t)),
+        Event::Title(t) => window.setTitle(&NSString::from_str(&t)),
         Event::Message(m) => eprintln!("vintrdp: {m}"),
         Event::Bell => NSBeep(),
         Event::Clipboard(text) => {
@@ -220,14 +266,30 @@ fn handle_event(event: Event) {
             board.clearContents();
             board.writeObjects(&NSArray::from_slice(&objects));
         }
-        Event::WarpPointer { x, y } => ui.view.warp_pointer(&ui.window, x, y),
+        Event::WarpPointer { x, y } => view.warp_pointer(&window, x, y),
         Event::Ended(outcome) => {
-            if !outcome.user_quit && outcome.code != 0 {
-                alert(mtm, "The remote session ended", &outcome.message);
+            if view.ivars().closed.get() {
+                return; // the window was closed: nothing to tell
             }
-            finish(outcome.code);
+            let name = view.ivars().title.borrow().clone();
+            if !view.ivars().connected.get() {
+                // It never got as far as a screen: say why over the manager,
+                // which is still there to fix the settings in.
+                update_manager_status();
+                if !outcome.user_quit && (outcome.code != 0 || !outcome.message.is_empty()) {
+                    if MANAGER.with(|m| m.get().is_some()) {
+                        show_manager_window(mtm);
+                    }
+                    alert(mtm, &format!("Could not connect to {name}"), &outcome.message);
+                }
+            } else if !outcome.user_quit && outcome.code != 0 {
+                alert(mtm, &format!("The session with {name} ended"), &outcome.message);
+            }
+            window.close();
+            // A window that never showed may not say it closed.
+            view.finish_session();
         }
-    });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -235,7 +297,22 @@ fn handle_event(event: Event) {
 
 #[derive(Default)]
 struct ViewIvars {
+    /// This window's place in SESSIONS.
+    id: Cell<u64>,
     session: OnceCell<Session>,
+    /// The saved connection, for its tile picture.
+    saved_id: RefCell<Option<String>>,
+    /// What to call the connection in messages.
+    title: RefCell<String>,
+    /// The server has sent a screen, so the window is showing.
+    connected: Cell<bool>,
+    /// The window has closed (or is closing): the session is on its way out.
+    closed: Cell<bool>,
+    redraw_queued: Arc<AtomicBool>,
+    last_thumbnail: Cell<Option<Instant>>,
+    /// A Command key is down with nothing pressed since: let go, it's a tap
+    /// of the Windows key (see modifier_changed).
+    command_tap: Cell<bool>,
     cursor: RefCell<Option<Retained<NSCursor>>>,
     /// Keys we've sent as pressed, released again when focus is lost.
     held: RefCell<Vec<Scancode>>,
@@ -371,6 +448,7 @@ define_class!(
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, e: &NSEvent) {
+            self.ivars().command_tap.set(false);
             let Some((session, (x, y))) = self.session().zip(self.to_session(e)) else { return };
             // Trackpads report points; a wheel notch is roughly 10 of them.
             let delta = if e.hasPreciseScrollingDeltas() { e.scrollingDeltaY() / 10.0 } else { e.scrollingDeltaY() };
@@ -390,12 +468,7 @@ define_class!(
     unsafe impl NSWindowDelegate for RdpView {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _n: &NSNotification) {
-            save_thumbnail(self, false);
-            let code = self.session().map_or(0, |s| {
-                s.quit();
-                s.wait(Duration::from_secs(3)).map_or(0, |o| if o.user_quit { 0 } else { o.code })
-            });
-            finish(code);
+            self.finish_session();
         }
 
         // Text copied elsewhere reaches the server when you come back here.
@@ -415,6 +488,8 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _n: &NSNotification) {
+            // ⌘-Tab away is no Windows-key tap.
+            self.ivars().command_tap.set(false);
             // Don't leave keys stuck down on the server.
             let held: Vec<Scancode> = self.ivars().held.borrow_mut().drain(..).collect();
             if let Some(s) = self.session() {
@@ -439,15 +514,42 @@ impl RdpView {
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
+    /// The window is closing: save its picture, disconnect, and once the
+    /// session has finished (on another thread, so other windows carry on),
+    /// let it go. Safe to call more than once.
+    fn finish_session(&self) {
+        if self.ivars().closed.replace(true) {
+            return;
+        }
+        if self.ivars().connected.get() {
+            save_thumbnail(self, false);
+        }
+        let id = self.ivars().id.get();
+        let Some(session) = self.session().cloned() else {
+            DispatchQueue::main().exec_async(move || session_gone(id, 1));
+            return;
+        };
+        session.quit();
+        std::thread::spawn(move || {
+            let code = session.wait(Duration::from_secs(5)).map_or(0, |o| if o.user_quit { 0 } else { o.code });
+            DispatchQueue::main().exec_async(move || session_gone(id, code));
+        });
+    }
+
     fn files_dropped(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) {
         let Some(session) = self.session() else { return };
         let paths = file_paths(&sender.draggingPasteboard());
         let point = self.convertPoint_fromView(sender.draggingLocation(), None);
         let (x, y) = self.point_to_session(point).unwrap_or((0, 0));
         let title = self.window().map(|w| w.title().to_string()).unwrap_or_default();
+        let id = self.ivars().id.get();
         launch::drop_files(session.clone(), paths, x, y, move |line| {
             let text = line.unwrap_or_else(|| title.clone());
-            DispatchQueue::main().exec_async(move || with_ui(|ui| ui.window.setTitle(&NSString::from_str(&text))));
+            DispatchQueue::main().exec_async(move || {
+                if let Some((window, _)) = find_session(id) {
+                    window.setTitle(&NSString::from_str(&text));
+                }
+            });
         });
     }
 
@@ -540,6 +642,7 @@ impl RdpView {
     }
 
     fn button(&self, e: &NSEvent, button: MouseButton, down: bool) {
+        self.ivars().command_tap.set(false);
         if let Some((s, (x, y))) = self.session().zip(self.to_session(e)) {
             s.mouse_button(button, down, x, y);
         }
@@ -547,6 +650,8 @@ impl RdpView {
 
     fn press(&self, event: &NSEvent) {
         trace_key("down", event);
+        // ⌘C and the like: Command was Ctrl, not a Windows-key tap.
+        self.ivars().command_tap.set(false);
         self.sync_modifiers(event.modifierFlags());
         if let Some(typed) = text_key(event) {
             for t in typed {
@@ -666,7 +771,27 @@ impl RdpView {
             0x36 => RCMD,
             _ => return,
         };
-        self.send_key(sc, flags & mask != 0);
+        let down = flags & mask != 0;
+        if mask != LCMD && mask != RCMD {
+            if down {
+                self.ivars().command_tap.set(false); // ⌘⇧…: a chord, not a tap
+            }
+            self.send_key(sc, down);
+            return;
+        }
+        // Command is Ctrl to the server (⌘C copies), but pressed and let go
+        // on its own it's the Windows key: the Start menu.
+        if down {
+            self.ivars().command_tap.set(true);
+            self.send_key(sc, true);
+        } else {
+            self.send_key(sc, false);
+            if self.ivars().command_tap.replace(false) {
+                let win = if mask == LCMD { scancode::LWIN } else { scancode::RWIN };
+                self.send_key(win, true);
+                self.send_key(win, false);
+            }
+        }
     }
 }
 
@@ -693,9 +818,104 @@ fn make_window(mtm: MainThreadMarker, view: &RdpView, config: &Config) -> Retain
     // SAFETY: AppKit's own pasteboard type constant.
     view.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
     window.makeFirstResponder(Some(view));
-    window.center();
-    window.makeKeyAndOrderFront(None);
+    // Shown once the server sends a screen (session_connected).
     window
+}
+
+// ---------------------------------------------------------------------------
+// The app: Dock clicks, the Window menu, quitting
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements; no Drop impl.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct AppDelegate;
+
+    impl AppDelegate {
+        #[unsafe(method(showManager:))]
+        fn show_manager_action(&self, _sender: Option<&AnyObject>) {
+            show_manager_window(self.mtm());
+        }
+    }
+
+    // SAFETY: NSObjectProtocol has no safety requirements.
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    // SAFETY: the methods below have AppKit's signatures.
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        /// A click on the Dock icon with nothing showing brings the manager back.
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn should_handle_reopen(&self, _app: &NSApplication, visible: bool) -> bool {
+            if !visible {
+                show_manager_window(self.mtm());
+            }
+            true
+        }
+
+        /// Quitting disconnects every session, after asking if the manager
+        /// started them (a session from the command line just goes).
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            let views: Vec<Retained<RdpView>> = session_views().into_iter().filter(|v| !v.ivars().closed.get()).collect();
+            if views.is_empty() {
+                return NSApplicationTerminateReply::TerminateNow;
+            }
+            if MANAGER.with(|m| m.get().is_some()) {
+                let a = NSAlert::new(self.mtm());
+                let what = if views.len() == 1 { "the open session".to_string() } else { format!("all {} open sessions", views.len()) };
+                a.setMessageText(&NSString::from_str(&format!("Disconnect {what} and quit?")));
+                a.addButtonWithTitle(ns_string!("Quit"));
+                a.addButtonWithTitle(ns_string!("Cancel"));
+                if a.runModal() != NSAlertFirstButtonReturn {
+                    return NSApplicationTerminateReply::TerminateCancel;
+                }
+            }
+            let sessions: Vec<Session> = views
+                .iter()
+                .filter_map(|v| {
+                    if v.ivars().connected.get() {
+                        save_thumbnail(v, false);
+                    }
+                    v.ivars().closed.set(true);
+                    v.session().cloned()
+                })
+                .collect();
+            for s in &sessions {
+                s.quit();
+            }
+            // Give them a few seconds, together, to log off cleanly.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            for s in &sessions {
+                s.wait(deadline.saturating_duration_since(Instant::now()));
+            }
+            NSApplicationTerminateReply::TerminateNow
+        }
+    }
+);
+
+/// Bring the connection manager to the front, opening it if this run
+/// started with a session from the command line.
+fn show_manager_window(mtm: MainThreadMarker) {
+    if MANAGER.with(|m| m.get().is_none()) {
+        show_manager(mtm);
+        return;
+    }
+    NSApplication::sharedApplication(mtm).activate();
+    with_manager(|m| {
+        let w = m.window();
+        if w.isMiniaturized() {
+            w.deminiaturize(None);
+        }
+        w.makeKeyAndOrderFront(None);
+    });
+}
+
+fn with_manager(f: impl FnOnce(&Manager)) {
+    MANAGER.with(|m| {
+        if let Some(m) = m.get() {
+            f(m)
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -791,22 +1011,6 @@ fn show_about(mtm: MainThreadMarker) {
     app.activateIgnoringOtherApps(true);
 }
 
-thread_local! {
-    /// The "Quit" menu item; aimed at whichever window is current.
-    static QUIT_ITEM: OnceCell<Retained<NSMenuItem>> = const { OnceCell::new() };
-}
-
-/// Point Cmd-Q at `window` (closing it is how we quit cleanly).
-fn quit_closes(window: &NSWindow, title: &str) {
-    QUIT_ITEM.with(|q| {
-        if let Some(item) = q.get() {
-            item.setTitle(&NSString::from_str(title));
-            // SAFETY: the window outlives the menu item's use of it (both live until exit).
-            unsafe { item.setTarget(Some(window)) };
-        }
-    });
-}
-
 fn install_menu(app: &NSApplication, mtm: MainThreadMarker) {
     let menubar = NSMenu::new(mtm);
     let app_item = NSMenuItem::new(mtm);
@@ -829,20 +1033,13 @@ fn install_menu(app: &NSApplication, mtm: MainThreadMarker) {
     app_menu.addItem(&import);
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     std::mem::forget(about_target);
-    // Closing the window disconnects cleanly and quits (see windowWillClose:).
-    // SAFETY: performClose: is an NSWindow action; a nil target reaches the key window.
+    // Asks first if sessions are open, then disconnects them all
+    // (AppDelegate's applicationShouldTerminate:).
+    // SAFETY: terminate: is NSApplication's action; a nil target reaches it.
     let quit = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            ns_string!("Disconnect and Quit"),
-            Some(sel!(performClose:)),
-            ns_string!("q"),
-        )
+        NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), ns_string!("Quit vintrdp"), Some(sel!(terminate:)), ns_string!("q"))
     };
     app_menu.addItem(&quit);
-    QUIT_ITEM.with(|q| {
-        let _ = q.set(quit);
-    });
     app_item.setSubmenu(Some(&app_menu));
 
     // Edit: ⌘X, ⌘C, ⌘V, ⌘A and ⌘Z reach text fields only through these items. A
@@ -870,6 +1067,24 @@ fn install_menu(app: &NSApplication, mtm: MainThreadMarker) {
         edit_menu.addItem(&item);
     }
     edit_item.setSubmenu(Some(&edit_menu));
+
+    // Window: the manager, then AppKit's list of open windows (the sessions).
+    let window_item = NSMenuItem::new(mtm);
+    menubar.addItem(&window_item);
+    let window_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Window"));
+    // SAFETY: standard NSWindow action; a nil target reaches the key window.
+    let minimize = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), ns_string!("Minimize"), Some(sel!(performMiniaturize:)), ns_string!("m"))
+    };
+    window_menu.addItem(&minimize);
+    // SAFETY: showManager: exists on the app delegate, the nil target's last stop.
+    let manager = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), ns_string!("Connection Manager"), Some(sel!(showManager:)), ns_string!("0"))
+    };
+    window_menu.addItem(&manager);
+    window_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    window_item.setSubmenu(Some(&window_menu));
+    app.setWindowsMenu(Some(&window_menu));
     app.setMainMenu(Some(&menubar));
 }
 
@@ -1358,7 +1573,6 @@ struct ManagerIvars {
     tile_scroll: OnceCell<Retained<NSScrollView>>,
     tile_area: OnceCell<Retained<FlippedView>>,
     tiles: RefCell<Vec<Retained<TileView>>>,
-    connecting: Cell<bool>,
 }
 
 define_class!(
@@ -1481,9 +1695,11 @@ define_class!(
 
     // SAFETY: NSWindowDelegate has no safety requirements.
     unsafe impl NSWindowDelegate for Manager {
+        /// With sessions open the manager just goes out of sight (the Window
+        /// menu or the Dock icon brings it back); without, it's the app.
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _n: &NSNotification) {
-            if !self.ivars().connecting.get() {
+            if session_views().iter().all(|v| v.ivars().closed.get()) {
                 std::process::exit(0);
             }
         }
@@ -1657,8 +1873,8 @@ impl Manager {
             return;
         }
         let Some((config, id)) = self.do_save() else { return };
-        self.ivars().connecting.set(true);
-        self.window().close();
+        // The manager stays: it goes to the Dock once the session's window
+        // shows, and says here if it can't connect.
         start_session(self.mtm(), config, Some(id));
     }
 
@@ -1697,7 +1913,6 @@ fn show_manager(mtm: MainThreadMarker) {
             tile_scroll: OnceCell::new(),
             tile_area: OnceCell::new(),
             tiles: RefCell::new(Vec::new()),
-            connecting: Cell::new(false),
         });
         // SAFETY: NSObject's init.
         unsafe { msg_send![super(this), init] }
@@ -1764,7 +1979,6 @@ fn show_manager(mtm: MainThreadMarker) {
         Some(id) => manager.select(Some(id)),
         None => manager.add_new(),
     }
-    quit_closes(&window, "Quit vintrdp");
     window.center();
     window.makeKeyAndOrderFront(None);
     // Tiles find the manager here; this also keeps it alive.

@@ -2537,6 +2537,7 @@ dependencies = [
  "dispatch2",
  "gtk4",
  "keyring",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",

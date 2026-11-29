@@ -24,6 +24,10 @@ vintrdp-core = { path = "../vintrdp-core", default-features = false }
 [target.'cfg(not(windows))'.dependencies]
 keyring = "4.2.0"
 
+# Whether a process is still running (launch::sweep_transfer).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 # macOS: AppKit (the objc2 framework crates enable all bindings by default)
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"

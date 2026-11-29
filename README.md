@@ -93,6 +93,12 @@ manager.
   Credential Manager on Windows, and the Secret Service (GNOME Keyring,
   KWallet) on Linux. Untick **Save password** to be asked each time.
 - On Windows, the manager follows the light or dark mode set in Settings.
+- On macOS, the manager stays open while you're connected, so you can open
+  as many sessions as you like, each in its own window of the one app. It
+  moves to the Dock once a session's window appears, and if a connection
+  fails it says why, with the settings still there to fix. **Window →
+  Connection Manager**, or clicking the Dock icon, brings it back; quitting
+  disconnects every session, after asking.
 
 Settings live in `~/Library/Application Support/vintrdp` on macOS,
 `%APPDATA%\vintrdp` on Windows and `~/.config/vintrdp` on Linux.
@@ -180,6 +186,9 @@ printers, ports and sound) under Terminal Services Configuration → Connections
   any keyboard layout. That includes on-screen keyboards and remote-control
   apps like RustDesk. Windows 2000 and 2003 receive them directly. NT 4.0 gets
   them as Alt+number codes, which covers Western European languages.
+- On a Mac, Command acts as Ctrl, so ⌘C and ⌘V copy and paste on the server.
+  Pressed and let go on its own, Command is the Windows key: it opens the
+  Start menu.
 
 ### The session window on Windows
 

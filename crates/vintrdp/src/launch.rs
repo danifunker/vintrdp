@@ -1065,9 +1065,50 @@ fn new_id() -> String {
     format!("{t:x}-{:x}", std::process::id())
 }
 
-/// Where files on their way to the server are staged.
+/// Where one session's files on their way to or from the server are staged:
+/// a folder of its own under Transfer, named for this process, since each
+/// session empties its transfer drive when it starts and several may run at
+/// once. It's left behind when the session ends (files copied from the
+/// server may still be waiting on the clipboard); [`sweep_transfer`] removes
+/// it once this process has gone.
 pub fn transfer_dir() -> PathBuf {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    transfer_root().join(format!("{}-{n}", std::process::id()))
+}
+
+fn transfer_root() -> PathBuf {
     settings_dir().join("Transfer")
+}
+
+/// Remove what earlier runs left in Transfer: the folders of processes that
+/// have exited, and the single shared folder older versions used.
+pub fn sweep_transfer() {
+    let Ok(entries) = std::fs::read_dir(transfer_root()) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let pid = name.split_once('-').and_then(|(pid, n)| n.parse::<u32>().ok().and(pid.parse::<u32>().ok()));
+        if pid.is_some_and(process_alive) {
+            continue;
+        }
+        let path = entry.path();
+        let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+    }
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 delivers nothing; it only checks the process exists.
+    let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Windows has no signal 0, so its sessions' folders are kept (they hold
+/// only copies); the old shared layout is still swept.
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    true
 }
 
 /// The imported licence, offered to every server when it exists. One global

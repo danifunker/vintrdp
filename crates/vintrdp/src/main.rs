@@ -105,6 +105,7 @@ fn main() {
             }
         }
     };
+    launch::sweep_transfer();
     std::process::exit(frontend::run(config));
 }
 
