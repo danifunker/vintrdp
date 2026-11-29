@@ -445,6 +445,8 @@ fn handle_event(event: Event) {
             }
             Event::Clipboard(text) => set_clipboard(hwnd, &text),
             Event::ClipboardFiles(paths) => set_clipboard_files(hwnd, &paths),
+            // Never sent: this front-end doesn't capture the mouse.
+            Event::PointerMode { .. } => {}
             Event::WarpPointer { x, y } => warp_pointer(hwnd, x, y),
             Event::Ended(outcome) => {
                 if !outcome.user_quit && outcome.code != 0 {

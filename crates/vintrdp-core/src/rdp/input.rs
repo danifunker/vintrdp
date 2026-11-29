@@ -37,6 +37,10 @@ pub(crate) struct Input {
 /// param1 (low 16 bits) and param2 (the rest).
 pub(crate) const TYPE_CHAR: u16 = 0xfffe;
 
+/// Queued by `Session::mouse_motion`: a movement (param1, param2 as i16)
+/// for a server with a relative mouse. Only VNC sessions act on it.
+pub(crate) const TYPE_MOTION: u16 = 0xfffc;
+
 /// The events that type `c`: Unicode key events if the server takes them,
 /// else an Alt+0nnn keypad code.
 pub(crate) fn expand_char(c: char, unicode: bool) -> Vec<Input> {

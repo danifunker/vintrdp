@@ -40,6 +40,7 @@ pub(crate) fn run(shared: &Arc<Shared>, rx: Receiver<LoopMsg>) -> Outcome {
         depth: config.depth,
         shared: true,
         verbose: config.verbose,
+        relative_pointer: shared.frontend.can_capture_pointer(),
     };
     let (mut client, sender) = vintrdp_vnc::client(tcp);
     let ready = Arc::new(AtomicBool::new(false));
@@ -155,6 +156,10 @@ impl Host for Adapter<'_> {
 
     fn bell(&self) {
         self.0.frontend.notify(Event::Bell);
+    }
+
+    fn pointer_mode(&self, relative: bool) {
+        self.0.frontend.notify(Event::PointerMode { relative });
     }
 
     fn clipboard(&self, text: String) {
@@ -324,7 +329,18 @@ impl InputState {
                         MOUSE_FLAG_BUTTON5 => Some(16),
                         _ => None,
                     };
+                    // A relative mouse: positions mean nothing to it (the
+                    // front-end sends movements), but buttons still count.
+                    let relative = m.relative();
+                    if relative && e.flags == MOUSE_FLAG_MOVE {
+                        continue;
+                    }
                     if let Some(bit) = wheel {
+                        if relative {
+                            m.motion(self.buttons | bit, 0, 0);
+                            m.motion(self.buttons, 0, 0);
+                            continue;
+                        }
                         m.pointer(self.buttons | bit, x, y);
                     } else {
                         let bit = match e.flags & (MOUSE_FLAG_BUTTON1 | MOUSE_FLAG_BUTTON2 | MOUSE_FLAG_BUTTON3) {
@@ -339,8 +355,13 @@ impl InputState {
                             self.buttons &= !bit;
                         }
                     }
-                    m.pointer(self.buttons, x, y);
+                    if relative {
+                        m.motion(self.buttons, 0, 0);
+                    } else {
+                        m.pointer(self.buttons, x, y);
+                    }
                 }
+                TYPE_MOTION if m.relative() => m.motion(self.buttons, e.param1 as i16 as i32, e.param2 as i16 as i32),
                 _ => {}
             }
         }

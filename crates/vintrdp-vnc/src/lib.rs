@@ -7,7 +7,8 @@
 //!   RA2ne_256).
 //! - **Encodings:** Raw, CopyRect, RRE, CoRRE, Hextile, Zlib, Tight (with
 //!   JPEG), TRLE and ZRLE, in 8, 16 or 24-bit colour; the cursor shape,
-//!   desktop size, the desktop's name, LastRect, and QEMU's scancode keys;
+//!   desktop size, the desktop's name, LastRect, QEMU's scancode keys and
+//!   pointer type (a guest with only a relative mouse);
 //!   continuous updates with fences (TigerVNC, TurboVNC).
 //! - **Keys:** [`keys`] turns PC scancodes into X keysyms on a US layout.
 //!
@@ -51,6 +52,10 @@ pub struct Settings {
     pub shared: bool,
     /// Log the handshake and the encodings in use to stderr.
     pub verbose: bool,
+    /// Ask QEMU to say when its guest's mouse is relative
+    /// ([`Host::pointer_mode`]). Only for a client that can then send
+    /// movements: QEMU reads every position as one while it's relative.
+    pub relative_pointer: bool,
 }
 
 /// The cursor shape the server set.
@@ -106,6 +111,11 @@ pub trait Host: Sync {
     fn client_key_made(&self, _bits: u32, _der: &[u8], _took: std::time::Duration) {}
     /// What the connection is doing, when it takes a while.
     fn status(&self, _text: &str) {}
+    /// QEMU says its guest's mouse only takes movements (`relative`), as a
+    /// PS/2 mouse does, or positions again. While relative, send
+    /// [`Batch::motion`] rather than [`Batch::pointer`]: QEMU reads a
+    /// position as a movement then.
+    fn pointer_mode(&self, _relative: bool) {}
 }
 
 /// What the server said about its desktop.
@@ -123,6 +133,7 @@ pub fn client(tcp: TcpStream) -> (Client, Sender) {
     let writer = Arc::new(Writer::new(Arc::new(tcp)));
     let shared = Arc::new(State {
         qemu_keys: AtomicBool::new(false),
+        relative: AtomicBool::new(false),
         size: Mutex::new((0, 0)),
         continuous: AtomicBool::new(false),
         pointer: Arc::new(Mutex::new(None)),
@@ -135,6 +146,8 @@ pub fn client(tcp: TcpStream) -> (Client, Sender) {
 struct State {
     /// The server takes QEMU's scancode key events.
     qemu_keys: AtomicBool,
+    /// QEMU's guest has a relative mouse (POINTER_TYPE_CHANGE).
+    relative: AtomicBool,
     /// The framebuffer's size, for update requests.
     size: Mutex<(u16, u16)>,
     /// The server sends updates continuously, unasked.
@@ -239,7 +252,10 @@ impl Client {
         let pf = Pf::ours(settings.depth);
         let mut m = vec![SET_PIXEL_FORMAT, 0, 0, 0];
         m.extend(pf.to_bytes());
-        let encodings = decode::encodings(&pf);
+        let mut encodings = decode::encodings(&pf);
+        if settings.relative_pointer {
+            encodings.push(decode::POINTER_TYPE_CHANGE);
+        }
         m.extend([SET_ENCODINGS, 0]);
         m.extend((encodings.len() as u16).to_be_bytes());
         for e in encodings {
@@ -385,6 +401,16 @@ impl Client {
                 Pseudo::Cursor(c) => host.cursor(c),
                 Pseudo::Name(name) => host.desktop_name(&name),
                 Pseudo::QemuKeys => self.state.qemu_keys.store(true, Ordering::Release),
+                Pseudo::PointerType { absolute } => {
+                    if self.verbose {
+                        eprintln!("vintrdp: VNC the guest's mouse is {}", if absolute { "absolute" } else { "relative" });
+                    }
+                    self.state.relative.store(!absolute, Ordering::Release);
+                    // QEMU's nudge repeats the last pointer event: one made
+                    // for the other mode would move the mouse.
+                    *self.state.pointer.lock().unwrap() = None;
+                    host.pointer_mode(!absolute);
+                }
             }
         }
         Ok(resized)
@@ -453,6 +479,8 @@ pub struct Sender {
 pub struct Batch {
     bytes: Vec<u8>,
     qemu_keys: bool,
+    /// The guest's mouse is relative (see [`Host::pointer_mode`]).
+    relative: bool,
     /// It has a key event.
     keys: bool,
     /// Its last PointerEvent.
@@ -488,6 +516,22 @@ impl Batch {
         self.pointer = Some(m);
     }
 
+    /// For a guest with a relative mouse: move it by (dx, dy), with these
+    /// buttons down. QEMU takes a movement as a position offset by 0x7FFF.
+    pub fn motion(&mut self, buttons: u8, dx: i32, dy: i32) {
+        let at = |d: i32| ((0x7fff + d).clamp(0, 0xffff) as u16).to_be_bytes();
+        let ([x0, x1], [y0, y1]) = (at(dx), at(dy));
+        self.bytes.extend([POINTER_EVENT, buttons, x0, x1, y0, y1]);
+        // What QEMU's nudge repeats: the buttons, without the movement.
+        let [c0, c1] = 0x7fffu16.to_be_bytes();
+        self.pointer = Some([POINTER_EVENT, buttons, c0, c1, c0, c1]);
+    }
+
+    /// The guest's mouse is relative: use [`Batch::motion`].
+    pub fn relative(&self) -> bool {
+        self.relative
+    }
+
     /// Clipboard text for the server, in Latin-1 as RFB has it.
     pub fn clipboard(&mut self, text: &str) {
         let text: Vec<u8> = text.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect();
@@ -504,7 +548,7 @@ impl Batch {
 impl Sender {
     /// An empty batch, knowing what the server takes.
     pub fn batch(&self) -> Batch {
-        Batch { qemu_keys: self.state.qemu_keys.load(Ordering::Acquire), ..Batch::default() }
+        Batch { qemu_keys: self.state.qemu_keys.load(Ordering::Acquire), relative: self.state.relative.load(Ordering::Acquire), ..Batch::default() }
     }
 
     /// Send a batch. After a key, QEMU's server is nudged: it looks for
@@ -705,6 +749,92 @@ mod tests {
         server.join().unwrap();
         // The server has gone: the reader ends.
         assert!(reader.join().unwrap().is_err());
+    }
+
+    /// Remembers what QEMU said about its guest's mouse.
+    struct Modes(std::sync::Mutex<Vec<bool>>);
+
+    impl super::Host for Modes {
+        fn resize(&self, _width: u16, _height: u16) {}
+        fn draw(&self, _x: usize, _y: usize, _w: usize, _h: usize, _px: &[u32]) {}
+        fn copy(&self, _sx: usize, _sy: usize, _x: usize, _y: usize, _w: usize, _h: usize) {}
+        fn pointer_mode(&self, relative: bool) {
+            self.0.lock().unwrap().push(relative);
+        }
+    }
+
+    /// QEMU's pointer type: asked for only when wanted; a relative guest
+    /// mouse gets movements offset by 0x7FFF, and its nudge repeats no
+    /// movement.
+    #[test]
+    fn relative_pointer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            s.write_all(b"RFB 003.008\n").unwrap();
+            read_n(&mut s, 12);
+            s.write_all(&[1, 1]).unwrap();
+            read_n(&mut s, 1);
+            s.write_all(&0u32.to_be_bytes()).unwrap();
+            read_n(&mut s, 1);
+            let mut init = vec![0, 4, 0, 2, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0];
+            init.extend(1u32.to_be_bytes());
+            init.push(b'q');
+            s.write_all(&init).unwrap();
+            read_n(&mut s, 20);
+            let se = read_n(&mut s, 4);
+            let encodings: Vec<i32> = read_n(&mut s, 4 * u16::from_be_bytes([se[2], se[3]]) as usize)
+                .chunks(4)
+                .map(|e| i32::from_be_bytes([e[0], e[1], e[2], e[3]]))
+                .collect();
+            assert!(encodings.contains(&-257), "{encodings:?}");
+            read_n(&mut s, 10); // the first request
+            // QEMU's own update with the pointer type: relative (x = 0).
+            let mut m = vec![0, 0, 0, 1];
+            m.extend(rect(0, 0, 4, 2, -257));
+            s.write_all(&m).unwrap();
+            assert_eq!(read_n(&mut s, 10)[..2], [3, 1]); // the next request
+            // A move of (+5, -3) with the left button down.
+            assert_eq!(read_n(&mut s, 6), [5, 1, 0x80, 0x04, 0x7f, 0xfc]);
+            // A key's nudge: the buttons again, moving nothing.
+            assert_eq!(read_n(&mut s, 12)[..4], [255, 0, 0, 1]);
+            assert_eq!(read_n(&mut s, 6), [5, 1, 0x7f, 0xff, 0x7f, 0xff]);
+        });
+
+        let (mut client, sender) = super::client(super::connect("127.0.0.1", port).unwrap());
+        let host = std::sync::Arc::new(Modes(std::sync::Mutex::new(Vec::new())));
+        let settings = super::Settings { depth: 24, relative_pointer: true, ..Default::default() };
+        client.handshake(&settings, &*host).unwrap();
+        let reader = {
+            let host = host.clone();
+            std::thread::spawn(move || client.run(&*host))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while host.0.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*host.0.lock().unwrap(), [true]);
+        let mut b = sender.batch();
+        assert!(b.relative());
+        b.motion(1, 5, -3);
+        sender.send(b).unwrap();
+        // QEMU's keys weren't offered here, so say they were: the nudge follows them.
+        sender.state.qemu_keys.store(true, Ordering::Release);
+        let mut b = sender.batch();
+        b.key('a' as u32, Some((0x1e, false)), true);
+        sender.send(b).unwrap();
+        server.join().unwrap();
+        assert!(reader.join().unwrap().is_err());
+    }
+
+    /// Without asking, there's no pointer type: QEMU keeps reading positions.
+    #[test]
+    fn pointer_type_only_when_asked() {
+        let pf = super::decode::Pf::ours(24);
+        assert!(!super::decode::encodings(&pf).contains(&super::decode::POINTER_TYPE_CHANGE));
     }
 
     #[test]

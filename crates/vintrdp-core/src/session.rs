@@ -37,6 +37,12 @@ pub enum Event {
     /// in the framebuffer: move the local pointer there, if it's over the
     /// session's window and the window has focus.
     WarpPointer { x: i32, y: i32 },
+    /// The server's mouse takes only movements (`relative`: QEMU's guest
+    /// with a PS/2 mouse), or positions again. While relative, send
+    /// [`Session::mouse_motion`]; positions are ignored, so the front-end
+    /// captures the mouse (hides and holds the local pointer) to send it.
+    /// Only for a front-end whose [`Frontend::can_capture_pointer`] is true.
+    PointerMode { relative: bool },
     /// The session is over.
     Ended(Outcome),
 }
@@ -61,6 +67,13 @@ pub trait Frontend: Send + Sync + 'static {
     /// Ask the user a yes/no question (e.g. "trust this certificate?").
     /// Called on the rdesktop thread, which blocks until it returns.
     fn ask(&self, _title: &str, _message: &str, _accept: &str, _reject: &str) -> bool {
+        false
+    }
+
+    /// The front-end can capture the mouse and send movements
+    /// ([`Event::PointerMode`]). Without, a server whose mouse is relative
+    /// gets positions, as it always did (QEMU turns them into movements).
+    fn can_capture_pointer(&self) -> bool {
         false
     }
 }
@@ -354,6 +367,12 @@ impl Session {
         };
         let flags = flag | if down { MOUSE_FLAG_DOWN } else { 0 };
         self.push([Input { message_type: RDP_INPUT_MOUSE, flags, param1: x, param2: y }]);
+    }
+
+    /// Move the server's mouse by (dx, dy) pixels, for a server whose
+    /// mouse is relative ([`Event::PointerMode`]); others ignore it.
+    pub fn mouse_motion(&self, dx: i16, dy: i16) {
+        self.push([Input { message_type: TYPE_MOTION, flags: 0, param1: dx as u16, param2: dy as u16 }]);
     }
 
     /// One wheel notch.

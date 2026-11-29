@@ -28,6 +28,8 @@ pub(crate) const XCURSOR: i32 = -240;
 pub(crate) const DESKTOP_SIZE: i32 = -223;
 pub(crate) const LAST_RECT: i32 = -224;
 pub(crate) const QEMU_KEY_EVENT: i32 = -258;
+/// QEMU's: the guest's mouse is absolute (x = 1) or relative (x = 0).
+pub(crate) const POINTER_TYPE_CHANGE: i32 = -257;
 pub(crate) const DESKTOP_NAME: i32 = -307;
 pub(crate) const EXTENDED_DESKTOP_SIZE: i32 = -308;
 pub(crate) const FENCE: i32 = -312;
@@ -128,6 +130,8 @@ pub(crate) enum Pseudo {
     Cursor(Option<CursorImage>),
     Name(String),
     QemuKeys,
+    /// The guest's mouse takes positions (true) or only movements.
+    PointerType { absolute: bool },
 }
 
 /// A zlib stream that lasts the whole connection, as Zlib, ZRLE and Tight
@@ -303,6 +307,7 @@ impl Decoder {
             DESKTOP_NAME => return src.string().map(Pseudo::Name),
             LAST_RECT => return Ok(Pseudo::LastRect),
             QEMU_KEY_EVENT => return Ok(Pseudo::QemuKeys),
+            POINTER_TYPE_CHANGE => return Ok(Pseudo::PointerType { absolute: x != 0 }),
             e => return Err(bad(format!("the server used encoding {e}, which we didn't ask for"))),
         }
         Ok(Pseudo::None)

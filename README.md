@@ -260,6 +260,13 @@ vintrdp -u dani -p secret vnc://mac.local    # macOS Screen Sharing
 - **Keyboard and mouse,** including the wheel, and the clipboard both ways (text
   in Latin-1, as VNC has it). QEMU's VNC server gets the keys as scancodes, so the
   keyboard layout doesn't matter there.
+- **A guest with only a relative mouse** (QEMU with a PS/2 mouse and no USB
+  tablet): on macOS, vintrdp asks QEMU which kind of mouse the guest has. If
+  it's relative, a click in the window captures the mouse, as VMware does:
+  the Mac pointer hides and stays put, and its movements go to the guest, so
+  only the guest's own pointer shows and nothing drifts. **Ctrl+⌘** lets go.
+  For pointer speed to match, untick *Enhance pointer precision* in the
+  guest. A guest that takes positions (a USB tablet) works as before.
 - On Windows NT 4.0 all of it works, VeNCrypt's TLS included. RealVNC's
   logon works there too, but its first connection is slow: the client needs an
   encryption key of its own, as big as the server's (2048 bits), and making one

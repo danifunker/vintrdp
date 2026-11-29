@@ -918,6 +918,7 @@ impl<'a> Conn<'a> {
                 for ev in input {
                     match ev.message_type {
                         TYPE_LOCKS => events.extend(self.locks.expand(ev.param1)),
+                        TYPE_MOTION => {}
                         TYPE_CHAR => {
                             let c = char::from_u32(ev.param1 as u32 | (ev.param2 as u32) << 16).unwrap_or('\0');
                             events.extend(self.locks.flush());

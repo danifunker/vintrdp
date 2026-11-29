@@ -203,6 +203,10 @@ impl Frontend for MacFrontend {
         self.screen
     }
 
+    fn can_capture_pointer(&self) -> bool {
+        true
+    }
+
     fn ask(&self, title: &str, message: &str, accept: &str, reject: &str) -> bool {
         let (tx, rx) = mpsc::channel();
         let (title, message, accept, reject) = (title.to_owned(), message.to_owned(), accept.to_owned(), reject.to_owned());
@@ -250,7 +254,17 @@ fn handle_event(id: u64, event: Event) {
                 window.invalidateCursorRectsForView(&view);
             }
         }
-        Event::Title(t) => window.setTitle(&NSString::from_str(&t)),
+        Event::Title(t) => {
+            view.ivars().window_title.replace(t);
+            view.show_title(&window);
+        }
+        Event::PointerMode { relative } => {
+            view.ivars().relative.set(relative);
+            if !relative {
+                view.release_pointer();
+            }
+            view.show_title(&window);
+        }
         Event::Message(m) => eprintln!("vintrdp: {m}"),
         Event::Bell => NSBeep(),
         Event::Clipboard(text) => {
@@ -313,6 +327,15 @@ struct ViewIvars {
     /// A Command key is down with nothing pressed since: let go, it's a tap
     /// of the Windows key (see modifier_changed).
     command_tap: Cell<bool>,
+    /// The title the session gave the window, before any mouse hint.
+    window_title: RefCell<String>,
+    /// The server's mouse takes only movements (QEMU with a PS/2 mouse):
+    /// a click captures the Mac's pointer to send them.
+    relative: Cell<bool>,
+    /// The pointer is captured: hidden, held still, its movements sent.
+    captured: Cell<bool>,
+    /// Fractional movement not yet sent, in session pixels.
+    motion_left: Cell<(f64, f64)>,
     cursor: RefCell<Option<Retained<NSCursor>>>,
     /// Keys we've sent as pressed, released again when focus is lost.
     held: RefCell<Vec<Scancode>>,
@@ -488,8 +511,9 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _n: &NSNotification) {
-            // ⌘-Tab away is no Windows-key tap.
+            // ⌘-Tab away is no Windows-key tap, and gives the pointer back.
             self.ivars().command_tap.set(false);
+            self.release_pointer();
             // Don't leave keys stuck down on the server.
             let held: Vec<Scancode> = self.ivars().held.borrow_mut().drain(..).collect();
             if let Some(s) = self.session() {
@@ -521,6 +545,7 @@ impl RdpView {
         if self.ivars().closed.replace(true) {
             return;
         }
+        self.release_pointer();
         if self.ivars().connected.get() {
             save_thumbnail(self, false);
         }
@@ -534,6 +559,60 @@ impl RdpView {
             let code = session.wait(Duration::from_secs(5)).map_or(0, |o| if o.user_quit { 0 } else { o.code });
             DispatchQueue::main().exec_async(move || session_gone(id, code));
         });
+    }
+
+    /// Hide the pointer and hold it still; its movements go to the server.
+    fn capture_pointer(&self) {
+        if self.ivars().captured.replace(true) {
+            return;
+        }
+        self.ivars().motion_left.set((0.0, 0.0));
+        NSCursor::hide();
+        // Held still, the pointer still reports how far it was moved.
+        CGAssociateMouseAndMouseCursorPosition(false);
+        if let Some(window) = self.window() {
+            self.show_title(&window);
+        }
+    }
+
+    fn release_pointer(&self) {
+        if !self.ivars().captured.replace(false) {
+            return;
+        }
+        CGAssociateMouseAndMouseCursorPosition(true);
+        NSCursor::unhide();
+        if let Some(window) = self.window() {
+            self.show_title(&window);
+        }
+    }
+
+    /// The session's title, with how to take or give back the pointer when
+    /// the server's mouse is relative.
+    fn show_title(&self, window: &NSWindow) {
+        let title = self.ivars().window_title.borrow().clone();
+        let title = if title.is_empty() { window.title().to_string() } else { title };
+        let hint = match (self.ivars().relative.get(), self.ivars().captured.get()) {
+            (true, true) => " \u{2014} press Ctrl+\u{2318} to release the mouse",
+            (true, false) => " \u{2014} click to control the mouse",
+            _ => "",
+        };
+        let base = title.split(" \u{2014} ").next().unwrap_or(&title).to_string();
+        window.setTitle(&NSString::from_str(&format!("{base}{hint}")));
+    }
+
+    /// A move of the captured pointer, in session pixels (the window may
+    /// be scaled), as whole-pixel movements.
+    fn send_motion(&self, e: &NSEvent) {
+        let Some(s) = self.session() else { return };
+        let scale = s.with_framebuffer(|w, h, _| self.fit(w, h).1).unwrap_or(1.0);
+        let (lx, ly) = self.ivars().motion_left.get();
+        // NSEvent's deltaY grows downwards, as the server's y does.
+        let (x, y) = (lx + e.deltaX() / scale, ly + e.deltaY() / scale);
+        let (dx, dy) = (x.trunc(), y.trunc());
+        self.ivars().motion_left.set((x - dx, y - dy));
+        if dx != 0.0 || dy != 0.0 {
+            s.mouse_motion(dx.clamp(-32000.0, 32000.0) as i16, dy.clamp(-32000.0, 32000.0) as i16);
+        }
     }
 
     fn files_dropped(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) {
@@ -636,6 +715,12 @@ impl RdpView {
     }
 
     fn motion(&self, e: &NSEvent) {
+        if self.ivars().relative.get() {
+            if self.ivars().captured.get() {
+                self.send_motion(e);
+            }
+            return;
+        }
         if let Some((s, (x, y))) = self.session().zip(self.to_session(e)) {
             s.mouse_move(x, y);
         }
@@ -643,6 +728,13 @@ impl RdpView {
 
     fn button(&self, e: &NSEvent, button: MouseButton, down: bool) {
         self.ivars().command_tap.set(false);
+        // A relative mouse: the first click takes the pointer, and isn't sent.
+        if self.ivars().relative.get() && !self.ivars().captured.get() {
+            if down {
+                self.capture_pointer();
+            }
+            return;
+        }
         if let Some((s, (x, y))) = self.session().zip(self.to_session(e)) {
             s.mouse_button(button, down, x, y);
         }
@@ -754,6 +846,12 @@ impl RdpView {
 
         let code = e.keyCode();
         let flags = e.modifierFlags().0;
+        // Ctrl+⌘ lets go of a captured pointer, as in VMware Fusion.
+        let both = NSEventModifierFlags::Control | NSEventModifierFlags::Command;
+        if self.ivars().captured.get() && e.modifierFlags().contains(both) {
+            self.ivars().command_tap.set(false);
+            self.release_pointer();
+        }
         let Some(sc) = scancode::from_mac_keycode(code) else { return };
         if code == 0x39 {
             // Caps Lock reports its toggle state, not the key: send the state.
@@ -782,7 +880,9 @@ impl RdpView {
         // Command is Ctrl to the server (⌘C copies), but pressed and let go
         // on its own it's the Windows key: the Start menu.
         if down {
-            self.ivars().command_tap.set(true);
+            // With Ctrl, Option or Shift already down it's a chord, not a tap.
+            let others = NSEventModifierFlags::Control | NSEventModifierFlags::Option | NSEventModifierFlags::Shift;
+            self.ivars().command_tap.set(!e.modifierFlags().intersects(others));
             self.send_key(sc, true);
         } else {
             self.send_key(sc, false);
