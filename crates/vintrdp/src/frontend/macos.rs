@@ -117,6 +117,7 @@ fn start_session(mtm: MainThreadMarker, config: Config, saved_id: Option<String>
     view.ivars().saved_id.replace(saved_id);
     let title = config.window_title();
     view.ivars().title.replace(title.strip_suffix(" - vintrdp").unwrap_or(&title).to_string());
+    view.ivars().server.replace(config.server.to_ascii_lowercase());
     let window = make_window(mtm, &view, &config);
     SESSIONS.with(|s| s.borrow_mut().push(SessionWindow { id, window, view: view.clone() }));
     update_manager_status();
@@ -294,7 +295,17 @@ fn handle_event(id: u64, event: Event) {
                     if MANAGER.with(|m| m.get().is_some()) {
                         show_manager_window(mtm);
                     }
-                    alert(mtm, &format!("Could not connect to {name}"), &outcome.message);
+                    let mut message = outcome.message.clone();
+                    // Windows XP and 2000 Professional take one connection:
+                    // a second hangs up, or takes over with a password.
+                    let server = view.ivars().server.borrow().clone();
+                    let twin = session_views().iter().any(|v| v.ivars().id.get() != id && !v.ivars().closed.get() && *v.ivars().server.borrow() == server);
+                    if twin {
+                        message.push_str(
+                            "\n\nAnother window is already connected to this computer. Windows XP and 2000 Professional take only one connection at a time: close that window (or connect with the password, which takes its session over) and try again.",
+                        );
+                    }
+                    alert(mtm, &format!("Could not connect to {name}"), &message);
                 }
             } else if !outcome.user_quit && outcome.code != 0 {
                 alert(mtm, &format!("The session with {name} ended"), &outcome.message);
@@ -318,6 +329,8 @@ struct ViewIvars {
     saved_id: RefCell<Option<String>>,
     /// What to call the connection in messages.
     title: RefCell<String>,
+    /// The computer it's connected to, as given (for the one-connection hint).
+    server: RefCell<String>,
     /// The server has sent a screen, so the window is showing.
     connected: Cell<bool>,
     /// The window has closed (or is closing): the session is on its way out.
@@ -1973,6 +1986,21 @@ impl Manager {
             return;
         }
         let Some((config, id)) = self.do_save() else { return };
+        // Already open: show that window rather than connect again (Windows XP
+        // takes one connection, so a second would fail or take it over).
+        // Option-Connect opens another anyway.
+        let force = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option);
+        let open = session_views().into_iter().find(|v| !v.ivars().closed.get() && v.ivars().saved_id.borrow().as_deref() == Some(id.as_str()));
+        if let (Some(view), false) = (open, force) {
+            if let Some(window) = view.window().filter(|_| view.ivars().connected.get()) {
+                NSApplication::sharedApplication(self.mtm()).activate();
+                if window.isMiniaturized() {
+                    window.deminiaturize(None);
+                }
+                window.makeKeyAndOrderFront(None);
+            }
+            return;
+        }
         // The manager stays: it goes to the Dock once the session's window
         // shows, and says here if it can't connect.
         start_session(self.mtm(), config, Some(id));

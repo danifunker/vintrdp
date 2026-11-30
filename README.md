@@ -99,6 +99,9 @@ manager.
   fails it says why, with the settings still there to fix. **Window →
   Connection Manager**, or clicking the Dock icon, brings it back; quitting
   disconnects every session, after asking.
+  Connecting to a connection that's already open brings its window to the
+  front (hold Option to open another): Windows XP and 2000 Professional take
+  only one connection at a time.
 
 Settings live in `~/Library/Application Support/vintrdp` on macOS,
 `%APPDATA%\vintrdp` on Windows and `~/.config/vintrdp` on Linux.
