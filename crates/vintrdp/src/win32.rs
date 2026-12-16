@@ -12,7 +12,7 @@ use std::os::windows::io::IntoRawHandle;
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HMODULE};
-use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetErrorMode};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::SystemInformation::GetVersion;
@@ -108,7 +108,8 @@ pub fn is_nt4() -> bool {
 }
 
 /// Where stderr goes. With arguments, the console we were started from, if any
-/// (Windows XP and later; a GUI program can't get one on NT 4.0 or 2000).
+/// (Windows XP and later; a GUI program can't get one on NT 4.0 or 2000), unless
+/// the standard handles were redirected: then where they lead.
 /// `VINTRDP_LOG=path` appends diagnostics to that file instead. Failing both,
 /// on a Windows with no `AttachConsole` they go to `%TEMP%\vintrdp.log`, so a
 /// program with no console can still be debugged.
@@ -118,7 +119,10 @@ pub fn set_up_output(attach: bool) {
     // SAFETY: kernel32's export with its prototype; failing just means there's
     // no console.
     let attach_console = unsafe { proc::<AttachConsole>("kernel32.dll", "AttachConsole") };
-    if attach {
+    // Not when the standard handles already lead somewhere (redirected to a file or
+    // a pipe, as scripts driving --control do): attaching makes them the console's on
+    // Windows XP, and the output and the commands would go past the script.
+    if attach && !has_handle(STD_OUTPUT_HANDLE) && !has_handle(STD_INPUT_HANDLE) {
         if let Some(attach_console) = attach_console {
             unsafe { attach_console(ATTACH_PARENT_PROCESS) };
         }

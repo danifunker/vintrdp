@@ -5,6 +5,7 @@
 #   macOS 13+      Intel + Apple silicon, as one universal app
 #   Linux          x64, arm64, riscv64: deb, rpm, Arch pkg, tarball; AppImage on x64 and arm64
 #   Windows NT 4.0 ARM (PINT), x86     built on Linux with ruststdwinnt4, a bare .exe each,
+#   Windows XP ARM64 (PiXP)            likewise (TLS only with its libraries: nt4-build),
 #                                      with GnuTLS built for NT 4.0 (cached) for TLS and NLA
 #
 # Each job installs a toolchain and system packages, then calls one script in
@@ -51,10 +52,10 @@ env:
   # what it downloads, so tracking main keeps the two in step; set a commit SHA
   # here to hold back an upstream change.
   ANYLINUX_REF: refs/heads/main
-  # The ruststdwinnt4 commit the NT 4.0 builds use (github.com/danifunker/ruststdwinnt4):
-  # its Rust 1.90 std for NT 4.0, cargo-nt4 and NT 4.0 SP0's export lists.
+  # The ruststdwinnt4 commit the NT 4.0 and XP builds use (github.com/danifunker/ruststdwinnt4):
+  # its Rust 1.90 std for NT 4.0 and XP, cargo-nt4 and the export lists.
   # ci.yml has the same value; change both.
-  RUSTSTDWINNT4_REF: 58948887ecbc8d7a56c221cdabb259eda58eb9da
+  RUSTSTDWINNT4_REF: b9b913858ad2ef6019ac91f3b4559653e2225ec3
 
 jobs:
   version:
@@ -196,15 +197,18 @@ jobs:
           if-no-files-found: error
 
   nt4-build:
-    name: Windows NT 4.0 build (${{ matrix.arch }})
+    name: Windows NT 4.0 / XP build (${{ matrix.arch }})
     needs: [version, nt4-deps]
     # Without the TLS libraries (their job failed), the build goes on without TLS.
+    # XP ARM64 (PiXP) has no nt4-deps job: its libraries need XP's own C headers, which
+    # are not public, so they are built elsewhere (build-deps-nt4.sh --arch xp-arm64);
+    # without them it is built without TLS.
     if: ${{ !cancelled() && needs.version.result == 'success' }}
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
-        arch: [arm, x86]
+        arch: [arm, x86, xp-arm64]
     defaults:
       run:
         working-directory: vintrdp
@@ -246,20 +250,21 @@ jobs:
             export VINTRDP_DEPS="$GITHUB_WORKSPACE/deps-nt4"
             tls=--tls
           else
-            echo "::warning::No TLS libraries for NT 4.0 (${{ matrix.arch }}): this build has no TLS or NLA"
+            echo "::warning::No TLS libraries for ${{ matrix.arch }}: this build has no TLS or NLA"
           fi
           scripts/dist/build-nt4.sh --arch ${{ matrix.arch }} $tls \
             --version "${{ needs.version.outputs.version }}" --out stage
       - name: Name it for the release
         run: |
           mkdir -p dist
-          cp stage/vintrdp-nt4-${{ matrix.arch }}.exe dist/vintrdp-nt4-${{ matrix.arch }}-${{ needs.version.outputs.version }}.exe
+          case "${{ matrix.arch }}" in xp-*) name=vintrdp-${{ matrix.arch }} ;; *) name=vintrdp-nt4-${{ matrix.arch }} ;; esac
+          cp stage/$name.exe dist/$name-${{ needs.version.outputs.version }}.exe
           # The bare .exe carries its licence and notices (vintrdp --licenses);
           # the zip has them as files, next to it.
-          cp stage/vintrdp-nt4-${{ matrix.arch }}.exe stage/vintrdp.exe
+          cp stage/$name.exe stage/vintrdp.exe
           cp LICENSE stage/LICENSE.txt
           cp THIRD-PARTY-NOTICES.txt stage/THIRD-PARTY-NOTICES.txt
-          (cd stage && zip -q ../dist/vintrdp-nt4-${{ matrix.arch }}-${{ needs.version.outputs.version }}.zip vintrdp.exe LICENSE.txt THIRD-PARTY-NOTICES.txt)
+          (cd stage && zip -q ../dist/$name-${{ needs.version.outputs.version }}.zip vintrdp.exe LICENSE.txt THIRD-PARTY-NOTICES.txt)
       - uses: actions/upload-artifact@v7
         with:
           name: dist-nt4-${{ matrix.arch }}

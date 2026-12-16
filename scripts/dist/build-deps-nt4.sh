@@ -2,7 +2,13 @@
 # Build vintrdp's C dependencies (GMP, Nettle, libtasn1, GNU libiconv, GnuTLS) as static
 # libraries for Windows NT 4.0, with ruststdwinnt4's toolchain, for the `tls` feature.
 #
-#   scripts/dist/build-deps-nt4.sh --arch arm|x86 [--prefix DIR]
+#   scripts/dist/build-deps-nt4.sh --arch arm|x86|xp-arm64|xp-arm|xp-x86|xp-x64 [--prefix DIR]
+#
+# The xp-* architectures are Windows XP (ruststdwinnt4's *-xp-windows-msvc targets: ARM64 and
+# 32-bit ARM are PiXP's, x86 and x64 Microsoft's): compiled by clang on the host like x86,
+# through the same wrappers with NT4_ARCH set, against XP's headers (PIXP_SDK in
+# ruststdwinnt4's nt4.env; for xp-x64 the Windows SDK's too, PINT_MSVC). They need neither
+# PINT's SDK nor Microsoft C.
 #
 # ARM (PINT) is compiled by Microsoft C for ARM under Wine, in the sandbox of PINT's SDK
 # (ruststdwinnt4's tools/pint-sdk); x86 by clang on the host (tools/x86), with the SDK's
@@ -53,8 +59,14 @@ done
 case "$ARCH" in
     arm) TARGET=thumbv7a-nt4-windows-msvc HOST=arm-w64-mingw32 ;;
     x86) TARGET=i686-nt4-windows-msvc HOST=i686-w64-mingw32 ;;
-    *) die "--arch arm or --arch x86 is required" ;;
+    xp-arm64) TARGET=aarch64-xp-windows-msvc HOST=aarch64-w64-mingw32 ;;
+    xp-arm) TARGET=thumbv7a-xp-windows-msvc HOST=arm-w64-mingw32 ;;
+    xp-x86) TARGET=i686-xp-windows-msvc HOST=i686-w64-mingw32 ;;
+    xp-x64) TARGET=x86_64-xp-windows-msvc HOST=x86_64-w64-mingw32 ;;
+    *) die "--arch arm, x86, xp-arm64, xp-arm, xp-x86 or xp-x64 is required" ;;
 esac
+# The XP platforms: ruststdwinnt4's clang wrappers, told which (tools/x86/nt4cc.py).
+case "$ARCH" in xp-*) export NT4_ARCH=$ARCH ;; esac
 NT4_ROOT=$(cd "${NT4_ROOT:-$DIST_ROOT/../ruststdwinnt4}" && pwd) || die "no ruststdwinnt4 (NT4_ROOT)"
 SDK="$NT4_ROOT/tools/pint-sdk"
 [ -x "$SDK" ] || die "$SDK: not a ruststdwinnt4 checkout"
@@ -132,7 +144,11 @@ step() {  # <name> <dir> <commands>
     group_end
 }
 
-if [ "$ARCH" = x86 ]; then GMP_ASM="gmp_cv_asm_underscore=yes gmp_cv_asm_w32=.long"; else GMP_ASM="gmp_cv_asm_underscore=no"; fi
+case "$ARCH" in
+    x86|xp-x86) GMP_ASM="gmp_cv_asm_underscore=yes gmp_cv_asm_w32=.long" ;;
+    xp-x64) GMP_ASM="gmp_cv_asm_underscore=no gmp_cv_asm_w32=.quad" ;;
+    *) GMP_ASM="gmp_cv_asm_underscore=no" ;;
+esac
 fetch "$GNU_MIRROR/gmp/gmp-$GMP.tar.xz" "$GMP_SHA"
 step gmp "$SRC/gmp-$GMP" \
     "./configure $CONF --disable-assembly $TOOLS $GMP_ASM; make -j$JOBS; make install"

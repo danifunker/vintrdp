@@ -27,13 +27,17 @@ diff -ruN a/gnutls-3.8.13/lib/global.c b/gnutls-3.8.13/lib/global.c
  #else
  #define _CONSTRUCTOR __attribute__((constructor))
  #define _DESTRUCTOR __attribute__((destructor))
-@@ -543,6 +549,12 @@
+@@ -543,6 +549,16 @@
  	return NULL;
  }
  
 +static void _CONSTRUCTOR lib_init(void);
 +#ifdef GNUTLS_MSC_INITIALIZER
 +#pragma section(".CRT$XCU")
++#ifdef __clang__
++/* (clang drops a static nothing refers to, and GnuTLS would never be initialized) */
++__attribute__((used))
++#endif
 +__declspec(allocate(".CRT$XCU")) static void (*const gnutls_lib_init_entry)(void) = lib_init;
 +#endif
 +
@@ -47,10 +51,10 @@ diff -ruN a/gnutls-3.8.13/lib/nettle/sysrng-windows.c b/gnutls-3.8.13/lib/nettle
  
  get_entropy_func _rnd_get_system_entropy = NULL;
  
-+#if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0500
-+/* Windows NT 4.0: RtlGenRandom (advapi32's SystemFunction036 of Windows XP), which
-+   ruststdwinnt4's nt4compat gives programs on NT 4.0 (entropy gathered in software: PINT
-+   has no CryptGenRandom). */
++#if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600
++/* Windows NT 4.0 and XP: RtlGenRandom (advapi32's SystemFunction036 of XP), which
++   ruststdwinnt4's nt4compat gives programs on NT 4.0 (PINT has no CryptGenRandom), and
++   XP has itself (PiXP's CryptoAPI provider is Wine's: not taken where not needed). */
 +__declspec(dllimport) BOOLEAN WINAPI SystemFunction036(PVOID buffer, ULONG length);
 +
 +static int _rnd_get_system_entropy_win32(void *rnd, size_t size)
@@ -88,8 +92,8 @@ diff -ruN a/gnutls-3.8.13/lib/system/certs.c b/gnutls-3.8.13/lib/system/certs.c
  	return r;
  }
 -#elif defined(_WIN32)
-+#elif defined(_WIN32) && !(defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0500)
-+/* (Windows NT 4.0 has no system certificate store, crypt32: no system trust there.) */
++#elif defined(_WIN32) && !(defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600)
++/* (No system trust before Vista: NT 4.0 has no crypt32; ruststdwinnt4 links XP without it.) */
  static int add_system_trust(gnutls_x509_trust_list_t list,
  			    unsigned int tl_flags, unsigned int tl_vflags)
  {
@@ -100,8 +104,8 @@ diff -ruN a/gnutls-3.8.13/lib/system/keys-win.c b/gnutls-3.8.13/lib/system/keys-
   *
   */
  
-+#if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0500
-+/* Windows NT 4.0 has no system key store (crypt32, ncrypt): the dummy, as elsewhere. */
++#if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600
++/* NT 4.0 and XP have no system key store (ncrypt, Vista's): the dummy, as elsewhere. */
 +#include "keys-dummy.c"
 +#else
 +
@@ -113,4 +117,4 @@ diff -ruN a/gnutls-3.8.13/lib/system/keys-win.c b/gnutls-3.8.13/lib/system/keys-
  	}
  }
 +
-+#endif /* _WIN32_WINNT < 0x0500 */
++#endif /* _WIN32_WINNT < 0x0600 */

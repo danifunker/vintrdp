@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# Build vintrdp.exe for Windows NT 4.0 with ruststdwinnt4's toolchain.
+# Build vintrdp.exe for Windows NT 4.0, or Windows XP, with ruststdwinnt4's toolchain.
 #
-#   scripts/dist/build-nt4.sh --arch arm|x86 [--tls] [options]
+#   scripts/dist/build-nt4.sh --arch arm|x86|xp-arm64|xp-arm|xp-x86|xp-x64 [--tls] [options]
+#
+# xp-* are Windows XP (ruststdwinnt4's *-xp-windows-msvc: ARM64 and 32-bit ARM are PiXP's,
+# x86 and x64 Microsoft's); the .exe is then vintrdp-xp-<arch>.exe, checked against XP's
+# exports. --tls takes VINTRDP_DEPS from build-deps-nt4.sh --arch xp-*.
 #
 # arm is NT 4.0 on ARM (PINT, on the Raspberry Pi), x86 is NT 4.0 on x86 (and the
 # build to try on Alpha under FX!32). Without --tls the front-end is pure Rust: RDP's
@@ -26,14 +30,24 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --arch) ARCH="${2:-}"; shift 2 ;;
         --tls) TLS=1; shift ;;
-        -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; common_usage; exit 0 ;;
+        -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; common_usage; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
 done
+# SYSTEM and VERSION: what the finished .exe is checked against (tools/peinfo.py).
+SYSTEM="NT 4.0 SP0" VERSION=4.0 NAME=vintrdp-nt4-$ARCH
 case "$ARCH" in
     arm) NT4_TARGET=thumbv7a-nt4-windows-msvc ;;
     x86) NT4_TARGET=i686-nt4-windows-msvc ;;
-    *) die "--arch arm or --arch x86 is required" ;;
+    xp-arm64) NT4_TARGET=aarch64-xp-windows-msvc ;;
+    xp-arm) NT4_TARGET=thumbv7a-xp-windows-msvc ;;
+    xp-x86) NT4_TARGET=i686-xp-windows-msvc ;;
+    xp-x64) NT4_TARGET=x86_64-xp-windows-msvc ;;
+    *) die "--arch arm, x86, xp-arm64, xp-arm, xp-x86 or xp-x64 is required" ;;
+esac
+case "$ARCH" in
+    xp-x64) SYSTEM="Windows XP x64" VERSION=5.2 NAME=vintrdp-xp-x64 ;;
+    xp-*) SYSTEM="Windows XP SP1" VERSION=5.1 NAME=vintrdp-$ARCH ;;
 esac
 export NT4_TARGET
 FEATURES=sound
@@ -68,7 +82,7 @@ if [ -z "${WINDRES:-}" ] && ! command -v llvm-windres >/dev/null 2>&1; then
     done
 fi
 
-EXE="$OUT_DIR/vintrdp-nt4-$ARCH.exe"
+EXE="$OUT_DIR/$NAME.exe"
 BUILT="$(release_dir "$NT4_TARGET")/vintrdp.exe"
 if [ "$SKIP_BUILD" != 1 ]; then
     # cargo-nt4 points the windows crates at its NT 4.0 copies, which cargo records in
@@ -83,8 +97,9 @@ fi
 [ -f "$BUILT" ] || die "no $BUILT"
 
 cp "$BUILT" "$EXE"
-group_start "NT 4.0 import check"
-python3 "$NT4/tools/peinfo.py" "$EXE" --defs "$NT4/imports/$ARCH" | grep -v '^\(sections\|relocations\) ' \
-    || die "vintrdp-nt4-$ARCH.exe needs what NT 4.0 SP0 lacks"
+group_start "$SYSTEM import check"
+python3 "$NT4/tools/peinfo.py" "$EXE" --defs "$NT4/imports/$ARCH" --system "$SYSTEM" --max-version "$VERSION" \
+    | grep -v '^\(sections\|relocations\) ' \
+    || die "$NAME.exe needs what $SYSTEM lacks"
 group_end
 log "done: $EXE"

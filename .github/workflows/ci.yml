@@ -105,17 +105,17 @@ jobs:
             cargo +1.90.0 check --locked --workspace
           fi
 
-  # The NT 4.0 builds of build.yml, so a pull request learns of an import NT 4.0
-  # lacks before a release does. RUSTSTDWINNT4_REF follows build.yml's.
+  # The NT 4.0 and XP builds of build.yml, so a pull request learns of an import NT 4.0
+  # or XP lacks before a release does. RUSTSTDWINNT4_REF follows build.yml's.
   nt4:
-    name: Windows NT 4.0 (${{ matrix.arch }})
+    name: Windows NT 4.0 / XP (${{ matrix.arch }})
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
-        arch: [arm, x86]
+        arch: [arm, x86, xp-arm64]
     env:
-      RUSTSTDWINNT4_REF: 58948887ecbc8d7a56c221cdabb259eda58eb9da
+      RUSTSTDWINNT4_REF: b9b913858ad2ef6019ac91f3b4559653e2225ec3
     defaults:
       run:
         working-directory: vintrdp
@@ -144,7 +144,7 @@ jobs:
       # cargo-nt4 fails on an import NT 4.0 SP0 lacks.
       - name: headless
         env:
-          NT4_TARGET: ${{ matrix.arch == 'arm' && 'thumbv7a-nt4-windows-msvc' || 'i686-nt4-windows-msvc' }}
+          NT4_TARGET: ${{ matrix.arch == 'arm' && 'thumbv7a-nt4-windows-msvc' || matrix.arch == 'xp-arm64' && 'aarch64-xp-windows-msvc' || 'i686-nt4-windows-msvc' }}
         run: ../ruststdwinnt4/tools/cargo-nt4 build --release -p vintrdp-core --example headless --no-default-features
       - name: The front-end
         run: git checkout Cargo.lock && scripts/dist/build-nt4.sh --arch ${{ matrix.arch }} --out stage
