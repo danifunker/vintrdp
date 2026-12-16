@@ -5,7 +5,7 @@
 #   macOS 13+      Intel + Apple silicon, as one universal app
 #   Linux          x64, arm64, riscv64: deb, rpm, Arch pkg, tarball; AppImage on x64 and arm64
 #   Windows NT 4.0 ARM (PINT), x86     built on Linux with ruststdwinnt4, a bare .exe each,
-#   Windows XP ARM64 (PiXP)            likewise (TLS only with its libraries: nt4-build),
+#   Windows XP ARM64 (PiXP)            likewise, TLS from a pre-release's libraries (nt4-build),
 #                                      with GnuTLS built for NT 4.0 (cached) for TLS and NLA
 #
 # Each job installs a toolchain and system packages, then calls one script in
@@ -56,6 +56,11 @@ env:
   # its Rust 1.90 std for NT 4.0 and XP, cargo-nt4 and the export lists.
   # ci.yml has the same value; change both.
   RUSTSTDWINNT4_REF: b9b913858ad2ef6019ac91f3b4559653e2225ec3
+  # The TLS libraries of the XP ARM64 build: built outside CI (they need XP's own C
+  # headers, which are not public) by scripts/dist/build-deps-nt4.sh --arch xp-arm64, and
+  # attached to this pre-release of this repository, with the archive's sha256.
+  XP_ARM64_DEPS_TAG: deps-xp-arm64-1
+  XP_ARM64_DEPS_SHA256: 37acedbbf5c7f74d6909f3c87e3a26ec8b581233a51cab1224c240250d16fa8a
 
 jobs:
   version:
@@ -201,8 +206,8 @@ jobs:
     needs: [version, nt4-deps]
     # Without the TLS libraries (their job failed), the build goes on without TLS.
     # XP ARM64 (PiXP) has no nt4-deps job: its libraries need XP's own C headers, which
-    # are not public, so they are built elsewhere (build-deps-nt4.sh --arch xp-arm64);
-    # without them it is built without TLS.
+    # are not public, so they are built elsewhere (build-deps-nt4.sh --arch xp-arm64) and
+    # taken from a pre-release (XP_ARM64_DEPS_TAG); without them it is built without TLS.
     if: ${{ !cancelled() && needs.version.result == 'success' }}
     runs-on: ubuntu-26.04
     strategy:
@@ -243,6 +248,17 @@ jobs:
         with:
           name: nt4-deps-${{ matrix.arch }}
           path: deps-nt4
+      - name: XP ARM64's TLS libraries
+        if: matrix.arch == 'xp-arm64'
+        continue-on-error: true
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$XP_ARM64_DEPS_TAG" -R "${{ github.repository }}" -p vintrdp-tls-deps-xp-arm64.tar.xz
+          echo "$XP_ARM64_DEPS_SHA256  vintrdp-tls-deps-xp-arm64.tar.xz" | sha256sum -c -
+          mkdir -p deps-nt4
+          tar -xJf vintrdp-tls-deps-xp-arm64.tar.xz -C deps-nt4 --strip-components=1
       - name: Build
         run: |
           tls=
