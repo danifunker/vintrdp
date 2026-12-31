@@ -85,6 +85,9 @@ impl Cliprdr {
 
     fn handle_data(&mut self, bytes: &[u8]) {
         let sh = &self.shared;
+        if trace() {
+            eprintln!("vintrdp: clip: server sent {} bytes of format {}", bytes.len(), sh.clipboard_format());
+        }
         if sh.clipboard_format() == CF_HDROP {
             let names = parse_drop_files(bytes);
             let transfer = sh.config.transfer.clone().unwrap_or_default();
@@ -133,9 +136,11 @@ impl Channel for Cliprdr {
     fn process(&mut self, data: &[u8], ctx: &mut Ctx) -> Result<()> {
         match parse(data)? {
             Pdu::Connect => self.sync(ctx),
+            // Acknowledge before asking for the data, as rdesktop and the
+            // spec do: XP's rdpclip may not answer a request that comes first.
             Pdu::FormatList(list) => {
-                self.format_announce(list, ctx);
                 ctx.send(packet(FORMAT_ACK, RESPONSE, &[]));
+                self.format_announce(list, ctx);
             }
             // We seem to get this when we announce while the server is still
             // busy with a paste; announcing again sorts it out.

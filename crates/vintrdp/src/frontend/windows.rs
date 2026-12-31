@@ -521,7 +521,8 @@ unsafe fn get_clipboard(hwnd: HWND) -> Option<String> {
 
 /// The window that shows the whole session, kept within the work area (the screen less
 /// the taskbar). A session as big as the screen doesn't fit with the window's frame; it
-/// is then shown at 1:1 with scroll bars (see `place`).
+/// is then scaled down, or with "Scale to window" off shown at 1:1 with scroll bars
+/// (see `place`).
 unsafe fn size_session_window(hwnd: HWND, width: i32, height: i32) {
     if is_fullscreen() {
         update_session_scroll(hwnd);
@@ -582,6 +583,8 @@ unsafe fn start_session(mut config: Config, saved_id: Option<String>) {
     let menu = GetSystemMenu(hwnd, false);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, FULLSCREEN_COMMAND, w!("&Full screen\tCtrl+Alt+Break"));
+    let checked = if SCALE_TO_WINDOW.load(Ordering::Relaxed) { MF_CHECKED } else { MF_UNCHECKED };
+    let _ = AppendMenuW(menu, MF_STRING | checked, SCALE_COMMAND, w!("&Scale to window"));
     size_session_window(hwnd, config.width as i32, config.height as i32);
     if config.fullscreen {
         // The session the size of the screen, shown at 1:1.
@@ -607,18 +610,33 @@ unsafe fn start_session(mut config: Config, saved_id: Option<String>) {
     }
 }
 
+/// How the session may be scaled to the client area (see `place`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fit {
+    grow: bool,
+    shrink: bool,
+}
+
+/// "Scale to window" on the session window's menu: on, the session is scaled to the
+/// window, keeping its aspect ratio; off, it is shown at 1:1 with scroll bars.
+static SCALE_TO_WINDOW: AtomicBool = AtomicBool::new(true);
+
+/// With "Scale to window" the session fills the window either way; full screen only
+/// shrinks one too big for the screen, so a session the size of the screen stays 1:1.
+fn session_fit() -> Fit {
+    let on = SCALE_TO_WINDOW.load(Ordering::Relaxed);
+    Fit { grow: on && !is_fullscreen(), shrink: on }
+}
+
 /// Where the framebuffer goes in the client area. When the client area holds all of it,
-/// it is scaled up to fill it, keeping its aspect ratio, unless `scale_up` is false (full
-/// screen), which centres it at 1:1. When it doesn't, it is drawn at
-/// 1:1, from the session pixel `scroll` along each direction that doesn't fit (centred
-/// along one that does), and the window clips it.
-///
-/// It is never shrunk. A session as big as the screen leaves a client area a little
-/// smaller than itself, and Windows' stretch, at least NT 4.0's on ARM, shrinks by
-/// dropping whole pixel columns, which takes thin strokes out of text.
-fn place(client: &RECT, fb_w: usize, fb_h: usize, scroll: (i32, i32), scale_up: bool) -> RECT {
+/// it is scaled up to fill it if `fit.grow`; when it doesn't, it is scaled down to fit
+/// if `fit.shrink`; either way keeping its aspect ratio, centred. Otherwise it is drawn
+/// at 1:1, from the session pixel `scroll` along each direction that doesn't fit
+/// (centred along one that does), and the window clips it.
+fn place(client: &RECT, fb_w: usize, fb_h: usize, scroll: (i32, i32), fit: Fit) -> RECT {
     let (cw, ch, w, h) = (client.right, client.bottom, fb_w as i32, fb_h as i32);
-    if scale_up && cw >= w && ch >= h {
+    let fits = cw >= w && ch >= h;
+    if w > 0 && h > 0 && cw > 0 && ch > 0 && (if fits { fit.grow } else { fit.shrink }) {
         let scale = (cw as f64 / w as f64).min(ch as f64 / h as f64);
         let (dw, dh) = ((w as f64 * scale) as i32, (h as f64 * scale) as i32);
         let (x, y) = ((cw - dw) / 2, (ch - dh) / 2);
@@ -652,7 +670,7 @@ unsafe fn update_session_scroll(hwnd: HWND) {
         }
         last = Some((client.right, client.bottom));
         let (w, h) = size.unwrap_or((client.right, client.bottom));
-        let fits = client.right >= w && client.bottom >= h;
+        let fits = session_fit().shrink || (client.right >= w && client.bottom >= h);
         let (mut sx, mut sy) = session_scroll();
         for (bar, room, size, pos) in [(SB_HORZ, client.right, w, &mut sx), (SB_VERT, client.bottom, h, &mut sy)] {
             let room = if fits { size } else { room };
@@ -678,6 +696,8 @@ unsafe fn update_session_scroll(hwnd: HWND) {
 
 /// The session window's system-menu item for full screen.
 const FULLSCREEN_COMMAND: usize = 0x10;
+/// Its item for "Scale to window" (see `session_fit`).
+const SCALE_COMMAND: usize = 0x20;
 /// The bar's buttons.
 const BAR_MINIMISE: usize = 1;
 const BAR_WINDOW: usize = 2;
@@ -910,10 +930,10 @@ unsafe fn paint_session(hwnd: HWND) {
     let mut client = RECT::default();
     let _ = GetClientRect(hwnd, &mut client);
     let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
-    let (scroll, scale_up) = (session_scroll(), !is_fullscreen());
+    let (scroll, fit) = (session_scroll(), session_fit());
     let drawn = current_session().and_then(|session| {
         session.with_framebuffer(|w, h, px| {
-            let dest = place(&client, w, h, scroll, scale_up);
+            let dest = place(&client, w, h, scroll, fit);
             // Letterbox bars, around the part of `dest` in the client area.
             let shown = RECT {
                 left: dest.left.max(0),
@@ -942,8 +962,15 @@ unsafe fn paint_session(hwnd: HWND) {
                 ..Default::default()
             };
             let (dw, dh) = (dest.right - dest.left, dest.bottom - dest.top);
-            // 1:1 or larger (see `place`).
-            SetStretchBltMode(hdc, COLORONCOLOR);
+            // Shrinking with COLORONCOLOR drops whole pixel columns, which takes
+            // thin strokes out of text; HALFTONE averages them. 1:1 or larger
+            // needs neither.
+            if dw < w as i32 || dh < h as i32 {
+                SetStretchBltMode(hdc, HALFTONE);
+                let _ = SetBrushOrgEx(hdc, 0, 0, None);
+            } else {
+                SetStretchBltMode(hdc, COLORONCOLOR);
+            }
             // 0x00RRGGBB in a little-endian u32 is exactly a 32-bit BI_RGB DIB.
             StretchDIBits(hdc, dest.left, dest.top, dw, dh, 0, 0, w as i32, h as i32, Some(px.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY);
         })
@@ -958,9 +985,9 @@ unsafe fn paint_session(hwnd: HWND) {
 unsafe fn to_session(hwnd: HWND, x: i32, y: i32) -> Option<(u16, u16)> {
     let mut client = RECT::default();
     let _ = GetClientRect(hwnd, &mut client);
-    let (scroll, scale_up) = (session_scroll(), !is_fullscreen());
+    let (scroll, fit) = (session_scroll(), session_fit());
     current_session()?.with_framebuffer(|w, h, _| {
-        let dest = place(&client, w, h, scroll, scale_up);
+        let dest = place(&client, w, h, scroll, fit);
         let (dw, dh) = ((dest.right - dest.left).max(1) as f64, (dest.bottom - dest.top).max(1) as f64);
         let sx = ((x - dest.left) as f64 * w as f64 / dw).clamp(0.0, w as f64 - 1.0);
         let sy = ((y - dest.top) as f64 * h as f64 / dh).clamp(0.0, h as f64 - 1.0);
@@ -984,10 +1011,10 @@ unsafe fn warp_pointer(hwnd: HWND, x: i32, y: i32) {
     if !inside(&now) {
         return;
     }
-    let (scroll, scale_up) = (session_scroll(), !is_fullscreen());
+    let (scroll, fit) = (session_scroll(), session_fit());
     let Some(mut to) = current_session().and_then(|s| {
         s.with_framebuffer(|w, h, _| {
-            let dest = place(&client, w, h, scroll, scale_up);
+            let dest = place(&client, w, h, scroll, fit);
             let (dw, dh) = ((dest.right - dest.left) as f64, (dest.bottom - dest.top) as f64);
             // The middle of the session pixel.
             let (x, y) = (x.clamp(0, w as i32 - 1) as f64 + 0.5, y.clamp(0, h as i32 - 1) as f64 + 0.5);
@@ -1132,6 +1159,13 @@ unsafe extern "system" fn session_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         WM_SYSCOMMAND if wparam.0 & 0xfff0 == FULLSCREEN_COMMAND => {
             set_fullscreen(hwnd, !is_fullscreen());
+            return LRESULT(0);
+        }
+        WM_SYSCOMMAND if wparam.0 & 0xfff0 == SCALE_COMMAND => {
+            let on = !SCALE_TO_WINDOW.fetch_xor(true, Ordering::Relaxed);
+            let _ = CheckMenuItem(GetSystemMenu(hwnd, false), SCALE_COMMAND as u32, (MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED }).0);
+            update_session_scroll(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
             return LRESULT(0);
         }
         WM_ACTIVATE => fullscreen_activated(hwnd, wparam.0 & 0xffff != 0, HWND(lparam.0 as *mut c_void)),
@@ -2484,4 +2518,43 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLIENT: RECT = RECT { left: 0, top: 0, right: 800, bottom: 600 };
+    const ON: Fit = Fit { grow: true, shrink: true };
+    const OFF: Fit = Fit { grow: false, shrink: false };
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn scales_to_the_window_keeping_the_aspect_ratio() {
+        // Too big: shrunk to fit, letterboxed top and bottom.
+        assert_eq!(place(&CLIENT, 1600, 1000, (0, 0), ON), rect(0, 50, 800, 550));
+        // Small: grown to fill the height, centred across.
+        assert_eq!(place(&CLIENT, 400, 400, (0, 0), ON), rect(100, 0, 700, 600));
+        // Full screen shrinks but doesn't grow.
+        let full = Fit { grow: false, shrink: true };
+        assert_eq!(place(&CLIENT, 400, 400, (0, 0), full), rect(200, 100, 600, 500));
+        assert_eq!(place(&CLIENT, 1600, 1200, (0, 0), full), rect(0, 0, 800, 600));
+    }
+
+    #[test]
+    fn off_is_one_to_one_and_scrolls() {
+        assert_eq!(place(&CLIENT, 400, 400, (0, 0), OFF), rect(200, 100, 600, 500));
+        // Too wide: from the scroll position across, centred down.
+        assert_eq!(place(&CLIENT, 1000, 500, (150, 0), OFF), rect(-150, 50, 850, 550));
+        // A scroll past the end stops at it.
+        assert_eq!(place(&CLIENT, 1000, 500, (900, 0), OFF), rect(-200, 50, 800, 550));
+    }
+
+    #[test]
+    fn empty_sizes_stay_put() {
+        assert_eq!(place(&rect(0, 0, 0, 0), 800, 600, (0, 0), ON), rect(0, 0, 800, 600));
+    }
 }

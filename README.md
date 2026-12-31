@@ -195,10 +195,12 @@ printers, ports and sound) under Terminal Services Configuration → Connections
 
 ### The session window on Windows
 
-- The remote desktop is shown at its real size, pixel for pixel. When the
-  window is too small for it, as it is when the session is as big as the
-  screen, scroll bars let you reach the rest. A window bigger than the session
-  scales it up.
+- The remote desktop is scaled to fit the window, keeping its shape, with
+  black bars where the window's shape differs. Turn off **Scale to window** on
+  the window's menu (right-click the title bar) to see it pixel for pixel
+  instead: when the window is too small for it, as it is when the session is
+  as big as the screen, scroll bars let you reach the rest. A VNC server picks
+  its own screen size, so the size you ask for applies to RDP only.
 - **Full screen** covers the whole screen, taskbar included: start with `-f`,
   press **Ctrl+Alt+Break**, or pick **Full screen** from the window's menu
   (right-click the title bar). With `-f` the session is the size of the screen.
