@@ -394,12 +394,22 @@ impl Form {
 
     /// Ask the host what it speaks. `always`: the Detect button, which asks
     /// whatever the form says; otherwise only when [`Form::wants_detection`].
+    #[cfg_attr(target_os = "macos", allow(dead_code))] // macOS asks on another thread
     pub fn detect(&mut self, always: bool) -> Detected {
-        if !always && !self.wants_detection() {
-            return Detected::NotNeeded;
-        }
-        let address = vintrdp_core::detect::bare_address(&self.computer);
-        let found = match vintrdp_core::detect::detect(&address) {
+        let Some(address) = self.detect_address(always) else { return Detected::NotNeeded };
+        let found = vintrdp_core::detect::detect(&address);
+        self.detected(always, &address, found)
+    }
+
+    /// What [`Form::detect`] would ask, or None when it needn't: for a front
+    /// end that asks on another thread and then calls [`Form::detected`].
+    pub fn detect_address(&self, always: bool) -> Option<String> {
+        (always || self.wants_detection()).then(|| vintrdp_core::detect::bare_address(&self.computer))
+    }
+
+    /// Take the answer from asking `address` (see [`Form::detect_address`]).
+    pub fn detected(&mut self, always: bool, address: &str, found: Result<Vec<vintrdp_core::detect::Found>, String>) -> Detected {
+        let found = match found {
             Ok(f) => f,
             // On Connect, what can't be asked is tried as RDP, as before detection.
             Err(_) if !always => return Detected::NotNeeded,

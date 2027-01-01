@@ -160,17 +160,24 @@ pub(crate) fn run(shared: &Arc<Shared>, rx: Receiver<LoopMsg>) -> Outcome {
                 }
                 // Windows XP refuses an address for about 30 seconds after a
                 // couple of connections that never got as far as a session
-                // (detection's probes, say). Wait that out rather than fail.
+                // (detection's probes, say), and each refused one starts that
+                // again: wait all of it out rather than fail.
                 if reset && refusals_left > 0 {
                     refusals_left -= 1;
-                    shared.frontend.notify(Event::Message("The server refused the connection for now; trying again in 15 seconds".into()));
+                    shared.frontend.notify(Event::Message("The server refused the connection for now; trying again in 30 seconds".into()));
                     // As VNC shows its progress: "text… title".
-                    shared.frontend.notify(Event::Title(format!("Server busy, trying again in 15 seconds\u{2026} {}", config.window_title())));
+                    shared.frontend.notify(Event::Title(format!("Server busy, trying again in 30 seconds\u{2026} {}", config.window_title())));
                     waiting_shown = true;
-                    if pause(shared, &rx, Duration::from_secs(15)) {
+                    if pause(shared, &rx, Duration::from_secs(30)) {
                         break closed_by_user("Connection cancelled");
                     }
                     continue;
+                }
+                if reset && !(reconnecting || retry_started.is_some()) {
+                    break ended(
+                        EX_PROTOCOL,
+                        format!("{server} kept refusing the connection. Windows XP does this for a while after several quick connections that didn't log on; wait a minute and try again."),
+                    );
                 }
                 // Two servers refuse RDP 5 but accept RDP 4: NT 4.0 TSE answers an
                 // RDP 5 request as "RDP 4" then rejects the channels we asked for,

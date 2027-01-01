@@ -18,7 +18,7 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSBeep,
     NSButton, NSControlStateValueOff, NSControlStateValueOn, NSCursor, NSEvent, NSEventModifierFlags,
     NSBorderType, NSGraphicsContext, NSGridCellPlacement, NSGridRowAlignment, NSGridView, NSImage, NSMenu, NSMenuItem, NSPopUpButton, NSResponder, NSScreen,
-    NSScrollView, NSSecureTextField, NSSlider, NSStackView, NSImageView, NSColor, NSBezierPath, NSTextAlignment, NSLineBreakMode, NSTextFieldDelegate, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardWriting, NSPasteboardTypeString, NSDragOperation, NSDraggingInfo, NSImageScaling,  NSControlTextEditingDelegate, NSTextField, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSScrollView, NSProgressIndicator, NSProgressIndicatorStyle, NSSecureTextField, NSSlider, NSStackView, NSImageView, NSColor, NSBezierPath, NSTextAlignment, NSLineBreakMode, NSTextFieldDelegate, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardWriting, NSPasteboardTypeString, NSDragOperation, NSDraggingInfo, NSImageScaling,  NSControlTextEditingDelegate, NSTextField, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFData, CFRetained, CGFloat};
 use objc2_core_graphics::{
@@ -140,6 +140,8 @@ fn start_session(mtm: MainThreadMarker, config: Config, saved_id: Option<String>
 fn session_connected(window: &NSWindow, view: &RdpView) {
     let mtm = MainThreadMarker::from(view);
     view.ivars().connected.set(true);
+    // The progress sheet goes before the manager goes to the Dock.
+    update_manager_status();
     window.center();
     CASCADE.set(window.cascadeTopLeftFromPoint(CASCADE.get()));
     NSApplication::sharedApplication(mtm).activate();
@@ -173,14 +175,30 @@ fn session_gone(id: u64, code: i32) {
     }
 }
 
-/// The manager's subtitle lists the sessions still connecting.
+/// The sessions still connecting, not yet ended or given up.
+fn connecting_views() -> Vec<Retained<RdpView>> {
+    session_views().into_iter().filter(|v| !v.ivars().connected.get() && !v.ivars().closed.get() && !v.ivars().ended.get()).collect()
+}
+
+/// The manager's subtitle lists the sessions still connecting, and its
+/// progress sheet says what the first is waiting on.
 fn update_manager_status() {
     // A session window stays hidden until it connects, so what it's waiting
     // on ("Server busy, trying again…", "Authenticating…": the part of its
     // title before "… ") shows here.
-    let connecting: Vec<String> = session_views()
+    let views = connecting_views();
+    if !DETECTING.with(|d| d.borrow().is_some()) {
+        match views.first() {
+            Some(v) => {
+                let name = v.ivars().title.borrow().clone();
+                let status = v.ivars().window_title.borrow().split_once("\u{2026} ").map(|(s, _)| format!("{s}\u{2026}"));
+                show_progress(&format!("Connecting to {name}\u{2026}"), status.as_deref().unwrap_or(""));
+            }
+            None => hide_progress(),
+        }
+    }
+    let connecting: Vec<String> = views
         .iter()
-        .filter(|v| !v.ivars().connected.get() && !v.ivars().closed.get())
         .map(|v| {
             let name = v.ivars().title.borrow().clone();
             match v.ivars().window_title.borrow().split_once("\u{2026} ") {
@@ -299,6 +317,7 @@ fn handle_event(id: u64, event: Event) {
                 return; // the window was closed: nothing to tell
             }
             let name = view.ivars().title.borrow().clone();
+            view.ivars().ended.set(true);
             if !view.ivars().connected.get() {
                 // It never got as far as a screen: say why over the manager,
                 // which is still there to fix the settings in.
@@ -347,6 +366,8 @@ struct ViewIvars {
     connected: Cell<bool>,
     /// The window has closed (or is closing): the session is on its way out.
     closed: Cell<bool>,
+    /// The session has ended (the window may still be open).
+    ended: Cell<bool>,
     redraw_queued: Arc<AtomicBool>,
     last_thumbnail: Cell<Option<Instant>>,
     /// A Command key is down with nothing pressed since: let go, it's a tap
@@ -1044,6 +1065,106 @@ fn with_manager(f: impl FnOnce(&Manager)) {
 }
 
 // ---------------------------------------------------------------------------
+// Progress sheet
+
+/// The sheet over the manager while it detects or a connection it started
+/// is on its way: it keeps the form out of reach until then, says what's
+/// happening, and Cancel stops it.
+struct Progress {
+    sheet: Retained<NSWindow>,
+    title: Retained<NSTextField>,
+    detail: Retained<NSTextField>,
+}
+
+/// Detection under way for the manager: its number, so a cancelled one's
+/// answer is dropped, and what to do once it's in the form (true to go on).
+struct Detecting {
+    number: u64,
+    always: bool,
+    then: Box<dyn FnOnce(&Manager, bool)>,
+}
+
+thread_local! {
+    static PROGRESS: RefCell<Option<Progress>> = const { RefCell::new(None) };
+    static DETECTING: RefCell<Option<Detecting>> = const { RefCell::new(None) };
+}
+
+fn show_progress(title: &str, detail: &str) {
+    let mtm = MainThreadMarker::new().unwrap();
+    let shown = PROGRESS.with(|p| {
+        p.borrow().as_ref().map(|p| {
+            p.title.setStringValue(&NSString::from_str(title));
+            p.detail.setStringValue(&NSString::from_str(detail));
+        })
+    });
+    if shown.is_some() {
+        return;
+    }
+    with_manager(|m| {
+        let (w, h) = (420.0, 124.0);
+        // SAFETY: a fresh window; it's kept in PROGRESS until it's ended, and
+        // isn't released when closed.
+        let sheet = unsafe {
+            let sheet = NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h)),
+                NSWindowStyleMask::Titled,
+                NSBackingStoreType::Buffered,
+                false,
+            );
+            sheet.setReleasedWhenClosed(false);
+            sheet
+        };
+        let content = sheet.contentView().unwrap();
+        let spinner = NSProgressIndicator::initWithFrame(NSProgressIndicator::alloc(mtm), NSRect::new(NSPoint::new(20.0, h - 52.0), NSSize::new(32.0, 32.0)));
+        spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        // SAFETY: no sender.
+        unsafe { spinner.startAnimation(None) };
+        content.addSubview(&spinner);
+        let text = |s: &str, y: f64, bold: bool| {
+            let t = NSTextField::labelWithString(&NSString::from_str(s), mtm);
+            t.setFrame(NSRect::new(NSPoint::new(66.0, y), NSSize::new(w - 86.0, 18.0)));
+            t.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+            if bold {
+                t.setFont(Some(&NSFont::boldSystemFontOfSize(NSFont::systemFontSize())));
+            }
+            content.addSubview(&t);
+            t
+        };
+        let title = text(title, h - 40.0, true);
+        let detail = text(detail, h - 62.0, false);
+        // SAFETY: the Manager outlives the sheet, and handles cancelProgress:.
+        let cancel = unsafe { NSButton::buttonWithTitle_target_action(ns_string!("Cancel"), Some(m), Some(sel!(cancelProgress:)), mtm) };
+        cancel.setFrame(NSRect::new(NSPoint::new(w - 110.0, 14.0), NSSize::new(92.0, 32.0)));
+        cancel.setKeyEquivalent(ns_string!("\u{1b}"));
+        content.addSubview(&cancel);
+        m.window().beginSheet_completionHandler(&sheet, None);
+        PROGRESS.with(|p| *p.borrow_mut() = Some(Progress { sheet, title, detail }));
+    });
+}
+
+fn hide_progress() {
+    let Some(p) = PROGRESS.with(|p| p.borrow_mut().take()) else { return };
+    with_manager(|m| m.window().endSheet(&p.sheet));
+    p.sheet.orderOut(None);
+}
+
+/// Detection's answer, back on the main thread.
+fn detect_done(number: u64, address: String, found: Result<Vec<vintrdp_core::detect::Found>, String>) {
+    let Some(d) = DETECTING.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.as_ref().is_some_and(|d| d.number == number) { d.take() } else { None }
+    }) else {
+        return; // cancelled
+    };
+    with_manager(|m| {
+        let go_on = m.apply_detected(d.always, &address, found);
+        (d.then)(m, go_on);
+    });
+    update_manager_status();
+}
+
+// ---------------------------------------------------------------------------
 // About window
 
 use launch::{GPL_URL, RDESKTOP_URL, REPO_URL};
@@ -1710,14 +1831,33 @@ define_class!(
     impl Manager {
         #[unsafe(method(connect:))]
         fn connect(&self, _sender: Option<&AnyObject>) {
-            self.do_connect();
+            self.detect_then(false, |m, go_on| {
+                if go_on {
+                    m.do_connect();
+                }
+            });
         }
 
         #[unsafe(method(detect:))]
         fn detect(&self, _sender: Option<&AnyObject>) {
-            if self.detect_into_form(true) {
-                self.do_save();
+            self.detect_then(true, |m, go_on| {
+                if go_on {
+                    m.do_save();
+                }
+            });
+        }
+
+        /// Cancel on the progress sheet: drop the detection, and stop the
+        /// connections still on their way.
+        #[unsafe(method(cancelProgress:))]
+        fn cancel_progress(&self, _sender: Option<&AnyObject>) {
+            DETECTING.with(|d| d.borrow_mut().take());
+            for view in connecting_views() {
+                view.ivars().ended.set(true);
+                view.finish_session();
             }
+            hide_progress();
+            update_manager_status();
         }
 
         #[unsafe(method(save:))]
@@ -1966,17 +2106,41 @@ impl Manager {
         Some((config, saved.id))
     }
 
-    /// Find out what the address speaks (see [`launch::Form::detect`]), asking
-    /// when there's more than one, and put the answer in the form. False to stop.
-    fn detect_into_form(&self, always: bool) -> bool {
+    /// Find out what the address speaks (see [`launch::Form::detect`]), on
+    /// another thread under the progress sheet, put the answer in the form,
+    /// then `then`, told whether to go on. `always`: the Detect button.
+    fn detect_then(&self, always: bool, then: impl FnOnce(&Manager, bool) + 'static) {
+        static NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let form = self.fields().read();
+        if always && form.computer.trim().is_empty() {
+            alert(self.mtm(), "Detect", "Enter a computer name or address first.");
+            return;
+        }
+        let Some(address) = form.detect_address(always) else { return then(self, true) };
+        if DETECTING.with(|d| d.borrow().is_some()) {
+            return;
+        }
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        DETECTING.with(|d| *d.borrow_mut() = Some(Detecting { number, always, then: Box::new(then) }));
+        show_progress(&format!("Detecting {}\u{2026}", form.computer.trim()), "Asking it about RDP, VNC and XDMCP");
+        std::thread::spawn(move || {
+            let found = vintrdp_core::detect::detect(&address);
+            DispatchQueue::main().exec_async(move || detect_done(number, address, found));
+        });
+    }
+
+    /// Put detection's answer in the form, asking when there's more than
+    /// one. False to stop.
+    fn apply_detected(&self, always: bool, address: &str, found: Result<Vec<vintrdp_core::detect::Found>, String>) -> bool {
         let mtm = self.mtm();
         let mut form = self.fields().read();
-        if always && form.computer.trim().is_empty() {
-            alert(mtm, "Detect", "Enter a computer name or address first.");
-            return false;
-        }
         let computer = form.computer.clone();
-        match form.detect(always) {
+        let detected = form.detected(always, address, found);
+        // What's asked next is asked over the form, not the sheet.
+        if matches!(detected, launch::Detected::Nothing(_) | launch::Detected::Several(_)) {
+            hide_progress();
+        }
+        match detected {
             launch::Detected::NotNeeded => return true,
             launch::Detected::Nothing(why) => {
                 alert(mtm, "Nothing answered", &why);
@@ -1993,10 +2157,8 @@ impl Manager {
         true
     }
 
+    /// Connect with what the form says (after detection, see `connect:`).
     fn do_connect(&self) {
-        if !self.detect_into_form(false) {
-            return;
-        }
         let Some((config, id)) = self.do_save() else { return };
         // Already open: show that window rather than connect again (Windows XP
         // takes one connection, so a second would fail or take it over).
