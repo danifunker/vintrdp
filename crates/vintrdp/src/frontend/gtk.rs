@@ -130,11 +130,12 @@ thread_local! {
 /// Show the window over `owner`, or change what it says. `on_cancel` runs
 /// when Cancel is pressed; the window is gone by then.
 fn show_progress(owner: &gtk::Window, title: &str, detail: &str, on_cancel: impl FnOnce() + 'static) {
+    let mut on_cancel: Option<Box<dyn FnOnce()>> = Some(Box::new(on_cancel));
     let updated = PROGRESS.with(|p| {
         p.borrow().as_ref().filter(|p| &p.owner == owner).map(|p| {
             p.title.set_text(title);
             p.detail.set_text(detail);
-            *p.on_cancel.borrow_mut() = Some(Box::new(on_cancel) as Box<dyn FnOnce()>);
+            *p.on_cancel.borrow_mut() = on_cancel.take();
         })
     });
     if updated.is_some() {
@@ -158,7 +159,7 @@ fn show_progress(owner: &gtk::Window, title: &str, detail: &str, on_cancel: impl
     body.append(&cancel);
     let window = gtk::Window::builder().title("vintrdp").transient_for(owner).modal(true).resizable(false).deletable(false).default_width(380).child(&body).build();
     window.set_default_widget(Some(&cancel));
-    let on_cancel: Rc<RefCell<Option<Box<dyn FnOnce()>>>> = Rc::new(RefCell::new(Some(Box::new(on_cancel))));
+    let on_cancel: Rc<RefCell<Option<Box<dyn FnOnce()>>>> = Rc::new(RefCell::new(on_cancel));
     let pressed = on_cancel.clone();
     cancel.connect_clicked(move |_| {
         hide_progress();
