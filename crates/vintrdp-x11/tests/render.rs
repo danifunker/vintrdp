@@ -37,6 +37,7 @@ fn ours(visual: vintrdp_x11::RootVisual) -> (Server, RustConnection) {
         font_path: Vec::new(),
         primary: false,
         visual,
+        builtin_wm: None,
         verbose: false,
     };
     let server = vintrdp_x11::start(settings, Box::new(Nothing)).unwrap();

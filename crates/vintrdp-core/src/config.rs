@@ -133,6 +133,9 @@ pub struct Config {
     pub x11_font_path: Vec<String>,
     /// X11: bridge PRIMARY too, not just CLIPBOARD (`?primary`).
     pub x11_primary: bool,
+    /// X11: vintrdp's own window manager, for X programs that come with
+    /// none (`x11://` only; `?wm=off` turns it off). It gives way to another.
+    pub x11_wm: bool,
     /// X11: the root's visual (`?visual=pseudocolor8`, or `truecolor24`).
     pub x11_visual: vintrdp_x11::RootVisual,
     /// `xdmcp://host`: the display manager to ask for a session.
@@ -220,6 +223,7 @@ impl Default for Config {
             x11_allow: Vec::new(),
             x11_font_path: Vec::new(),
             x11_primary: false,
+            x11_wm: true,
             x11_visual: vintrdp_x11::RootVisual::TrueColor24,
             xdmcp: None,
             verbose: false,
@@ -388,6 +392,7 @@ impl Config {
             c.x11_allow = parse_x11_allow(&server);
             c.x11_font_path = parse_x11_font_path(&server);
             c.x11_primary = query_flag(&server, "primary");
+            c.x11_wm = query_list(&server, "wm").first().is_none_or(|v| !v.eq_ignore_ascii_case("off"));
             c.x11_visual = parse_x11_visual(&server)?;
             c.xdmcp = parse_xdmcp(&server)?;
         }

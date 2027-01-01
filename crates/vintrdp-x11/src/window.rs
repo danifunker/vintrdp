@@ -643,6 +643,17 @@ impl State {
 
     pub fn change_window_attributes(&mut self, ctx: &Ctx, r: &mut Reader) -> Answer {
         let id = r.u32()?;
+        self.win(id)?;
+        // A window manager asking for the window's redirect, which vintrdp's
+        // own holds: that one gives way (rather than BadAccess below).
+        if let Some(events) = event_mask_value(&mut r.clone()) {
+            if events & event::SUBSTRUCTURE_REDIRECT_MASK != 0 {
+                let holders: Vec<u32> = self.windows[&id].events.iter().filter(|&&(s, m)| s != ctx.slot && m & event::SUBSTRUCTURE_REDIRECT_MASK != 0).map(|e| e.0).collect();
+                for slot in holders {
+                    self.builtin_wm_gives_way(slot);
+                }
+            }
+        }
         let w = self.win(id)?;
         let values = self.window_values(ctx, w, r, false)?;
         // Backing store turned on or off: the window draws elsewhere now.
@@ -1430,4 +1441,18 @@ impl State {
             self.deliver(parent, event::SUBSTRUCTURE_NOTIFY_MASK, &e);
         }
     }
+}
+
+/// The event mask in a ChangeWindowAttributes value list (mask, then a
+/// value for each bit set, in bit order), if it has one.
+fn event_mask_value(r: &mut Reader) -> Option<u32> {
+    const EVENT_MASK: u32 = 1 << 11;
+    let mask = r.u32().ok()?;
+    if mask & EVENT_MASK == 0 {
+        return None;
+    }
+    for _ in 0..(mask & (EVENT_MASK - 1)).count_ones() {
+        r.u32().ok()?;
+    }
+    r.u32().ok()
 }

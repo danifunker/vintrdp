@@ -48,6 +48,7 @@ fn server_with_key(manager: SocketAddr, log: &Log, key: Option<xdmauth::Key>) ->
         font_path: Vec::new(),
         primary: false,
         visual: Default::default(),
+        builtin_wm: None,
         verbose: false,
     };
     vintrdp_x11::start(settings, Box::new(log.clone())).unwrap()
@@ -203,6 +204,7 @@ fn listening_takes_a_cookie_from_anywhere() {
         font_path: Vec::new(),
         primary: false,
         visual: Default::default(),
+        builtin_wm: None,
         verbose: false,
     };
     let server = vintrdp_x11::start(settings, Box::new(Log::default())).unwrap();

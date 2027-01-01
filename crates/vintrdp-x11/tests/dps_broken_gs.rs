@@ -122,6 +122,7 @@ fn settings() -> Settings {
         font_path: Vec::new(),
         primary: false,
         visual: Default::default(),
+        builtin_wm: None,
         verbose: false,
     }
 }

@@ -362,11 +362,22 @@ vintrdp 'x11://:1?allow=sparc20,indy'     # and these two
 vintrdp 'x11://0.0.0.0:1'                 # any host with the cookie printed
 ```
 
+Programs that come to an `x11://` display without a window manager of their
+own get vintrdp's: a title bar on each window with its name and a close box
+(it asks the program to close, or disconnects it if it can't be asked), and
+a strip along the bottom. Drag the title to move a window and the bottom
+strip to resize it; a click raises it and gives it the keyboard; new windows
+are cascaded. Start another window manager (twm, fvwm, a desktop's) and
+vintrdp's steps aside, leaving it the windows; it takes them back a few
+seconds after that one quits. `?wm=off` leaves the windows unmanaged. An
+`xdmcp://` session brings its own, so it gets none.
+
 Options, after `?` and joined with `&`, for either kind of address:
 
 | Option | Does |
 |---|---|
 | `visual=pseudocolor8` | an 8-bit screen, PseudoColor by default, as an 8-bit X terminal: old CDE, VUE and Motif programs often prefer it, and CDE's Style Manager recolours the desktop live. The default, `truecolor24`, also offers DirectColor, and PseudoColor at 8 bits beside it, as the overlay planes of Sun's, SGI's and HP's framebuffers did: programs that look for an 8-bit visual get windows of that depth, each shown through its own colormap |
+| `wm=off` | (`x11://` only) no built-in window manager: the programs' windows go unmanaged, for a window manager that starts later and expects none |
 | `primary` | the selection (PRIMARY) goes to the local clipboard too, not just CLIPBOARD: select text in an xterm and it's copied; the local clipboard pastes with the middle button |
 | `fontpath=/dir,tcp/host:7100` | font folders on this machine (with a fonts.dir), and font servers (`tcp/host:port`, xfs and vendors' own), after the built-in ones: X.org's misc, 75dpi and 100dpi bitmap fonts (ISO 8859-1). A host's font server brings its other charsets and its own fonts: HP-UX's (port 7000) gives HP VUE its Bitstream hp-roman8 fonts |
 

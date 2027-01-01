@@ -126,6 +126,7 @@ fn a_context_paints_and_answers() {
         font_path: Vec::new(),
         primary: false,
         visual: Default::default(),
+        builtin_wm: None,
         verbose: false,
     };
     let server = vintrdp_x11::start(settings, Box::new(Nothing)).unwrap();
@@ -269,6 +270,7 @@ impl Session {
             font_path: Vec::new(),
             primary: false,
             visual: Default::default(),
+            builtin_wm: None,
             verbose: false,
         };
         let server = vintrdp_x11::start(settings, Box::new(Nothing)).unwrap();

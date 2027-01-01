@@ -53,6 +53,7 @@ pub mod wire;
 mod dps;
 pub mod xdmauth;
 pub mod xdmcp;
+pub mod wm;
 
 pub use visual::RootVisual;
 use server::Msg;
@@ -143,6 +144,10 @@ pub struct Settings {
     /// PseudoColor at 8, as an 8-bit X terminal (old CDE and Motif
     /// applications prefer it).
     pub visual: RootVisual,
+    /// The secret of vintrdp's own window manager ([`wm`]), which logs in
+    /// with it as the authorization [`wm::AUTH_NAME`]. A client that then
+    /// asks to manage the root's windows takes over from it.
+    pub builtin_wm: Option<Vec<u8>>,
     pub verbose: bool,
 }
 
@@ -158,6 +163,8 @@ pub(crate) struct Auth {
     pub xdmauth: Mutex<Option<xdmauth::Authorization>>,
     /// The manager's address, for XDM-AUTHORIZATION-1's check of clients.
     pub manager_ip: Mutex<Option<IpAddr>>,
+    /// The built-in window manager's secret (see [`Settings::builtin_wm`]).
+    pub wm: Option<Vec<u8>>,
 }
 
 impl Auth {
@@ -451,6 +458,7 @@ pub fn start(settings: Settings, host: Box<dyn Host>) -> io::Result<Server> {
         strict: settings.xdmcp.is_some(),
         xdmauth: Mutex::new(None),
         manager_ip: Mutex::new(None),
+        wm: settings.builtin_wm.clone(),
     });
     // Bounded, so a client sending faster than the server works waits.
     let (tx, rx) = mpsc::sync_channel(256);
@@ -535,9 +543,10 @@ fn accept(listener: TcpListener, unix: Option<UnixListener>, hosts: Arc<Mutex<Ho
         next += 1;
         let (conn, tx) = (next, tx.clone());
         // Others must give the cookie.
+        let wm = auth.wm.clone();
         let auth = (!by_address).then(|| auth.clone());
         let spawned = std::thread::Builder::new().name("x11-client".into()).spawn(move || {
-            if let Err(e) = client(conn, stream, local, peer, &tx, auth.as_deref()) {
+            if let Err(e) = client(conn, stream, local, peer, &tx, auth.as_deref(), wm.as_deref()) {
                 if verbose {
                     eprintln!("vintrdp: X11: client {conn}: {e}");
                 }
@@ -555,7 +564,7 @@ pub(crate) const MAX_BIG_REQUEST: u32 = 4 << 20;
 
 /// A client's reader: the connection setup, then its requests, whole, for
 /// the server thread.
-fn client(conn: u64, stream: Stream, local: bool, peer: Option<IpAddr>, tx: &mpsc::SyncSender<Msg>, auth: Option<&Auth>) -> io::Result<()> {
+fn client(conn: u64, stream: Stream, local: bool, peer: Option<IpAddr>, tx: &mpsc::SyncSender<Msg>, auth: Option<&Auth>, wm: Option<&[u8]>) -> io::Result<()> {
     match &stream {
         Stream::Tcp(s) => {
             s.set_nonblocking(false)?;
@@ -573,7 +582,9 @@ fn client(conn: u64, stream: Stream, local: bool, peer: Option<IpAddr>, tx: &mps
     let (name, data) = (order.u16([head[6], head[7]]) as usize, order.u16([head[8], head[9]]) as usize);
     let mut given = vec![0; name + wire::pad(name) + data + wire::pad(data)];
     input.read_exact(&mut given)?;
-    if let Some(auth) = auth {
+    // vintrdp's own window manager, from this machine, with its secret.
+    let builtin = local && wm.is_some_and(|secret| &given[..name] == wm::AUTH_NAME && &given[name + wire::pad(name)..][..data] == secret);
+    if let Some(auth) = auth.filter(|_| !builtin) {
         let (proto, key) = (&given[..name], &given[name + wire::pad(name)..][..data]);
         let cookie = auth.cookie.lock().unwrap().clone();
         let refused = if proto.is_empty() {
@@ -613,7 +624,7 @@ fn client(conn: u64, stream: Stream, local: bool, peer: Option<IpAddr>, tx: &mps
     })?;
     let big = Arc::new(AtomicBool::new(false));
     let shutdown = stream.try_clone()?;
-    tx.send(Msg::Connect { conn, order, major, out, stream: shutdown, local, big: big.clone() }).map_err(|_| closed())?;
+    tx.send(Msg::Connect { conn, order, major, out, stream: shutdown, local, big: big.clone(), builtin }).map_err(|_| closed())?;
     if major != 11 {
         return Ok(());
     }

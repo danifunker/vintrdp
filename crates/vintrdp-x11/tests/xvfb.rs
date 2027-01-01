@@ -39,6 +39,7 @@ fn ours_with(visual: vintrdp_x11::RootVisual) -> (Server, RustConnection) {
         font_path: Vec::new(),
         primary: false,
         visual,
+        builtin_wm: None,
         verbose: false,
     };
     let server = vintrdp_x11::start(settings, Box::new(Nothing)).unwrap();
@@ -846,6 +847,7 @@ fn eight_bit_windows_on_the_24_bit_screen_match_xvfb() {
         font_path: Vec::new(),
         primary: false,
         visual: Default::default(),
+        builtin_wm: None,
         verbose: false,
     };
     let _server = vintrdp_x11::start(settings, Box::new(shown.clone())).unwrap();

@@ -40,6 +40,7 @@ fn server() -> (Server, Screen) {
         font_path: Vec::new(),
         primary: false,
         visual: Default::default(),
+        builtin_wm: None,
         verbose: false,
     };
     (vintrdp_x11::start(settings, Box::new(screen.clone())).unwrap(), screen)
@@ -435,6 +436,7 @@ fn clipboard_both_ways() {
         font_path: Vec::new(),
         primary: false,
         visual: Default::default(),
+        builtin_wm: None,
         verbose: false,
     };
     let server = vintrdp_x11::start(settings, Box::new(clip.clone())).unwrap();
@@ -592,6 +594,7 @@ fn pseudocolor_through_the_installed_map() {
         font_path: Vec::new(),
         primary: false,
         visual: vintrdp_x11::RootVisual::PseudoColor8,
+        builtin_wm: None,
         verbose: false,
     };
     let server = vintrdp_x11::start(settings, Box::new(px.clone())).unwrap();
@@ -695,6 +698,7 @@ fn typed_characters_and_locks() {
         font_path: Vec::new(),
         primary: false,
         visual: Default::default(),
+        builtin_wm: None,
         verbose: false,
     };
     let server = vintrdp_x11::start(settings, Box::new(Screen::default())).unwrap();
@@ -776,6 +780,7 @@ fn screen_saver() {
         font_path: Vec::new(),
         primary: false,
         visual: Default::default(),
+        builtin_wm: None,
         verbose: false,
     };
     let server = vintrdp_x11::start(settings, Box::new(shown.clone())).unwrap();

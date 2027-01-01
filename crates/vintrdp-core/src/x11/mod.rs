@@ -42,6 +42,9 @@ pub(crate) fn run(shared: &Arc<Shared>, rx: Receiver<LoopMsg>) -> Outcome {
     });
     // Listening for clients: a cookie lets in hosts not on the list.
     let cookie = xdmcp.is_none().then(vintrdp_x11::new_cookie);
+    // X programs that come with no window manager get vintrdp's (not XDMCP's
+    // sessions, which bring their own; nor their login screen).
+    let wm_secret = (xdmcp.is_none() && config.x11_wm).then(vintrdp_x11::new_cookie);
     let settings = Settings {
         width: config.width.min(u16::MAX as u32) as u16,
         height: config.height.min(u16::MAX as u32) as u16,
@@ -54,6 +57,7 @@ pub(crate) fn run(shared: &Arc<Shared>, rx: Receiver<LoopMsg>) -> Outcome {
         font_path: config.x11_font_path.clone(),
         primary: config.x11_primary,
         visual: config.x11_visual,
+        builtin_wm: wm_secret.clone(),
         verbose: config.verbose,
     };
     let failure = Arc::new(Mutex::new(None));
@@ -75,6 +79,10 @@ pub(crate) fn run(shared: &Arc<Shared>, rx: Receiver<LoopMsg>) -> Outcome {
     }
     shared.frontend.notify(Event::Title(config.x11_title_at(listen.port())));
     shared.clipboard_ready();
+    let wm_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Some(secret) = wm_secret {
+        start_wm(std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), at.port()), secret, wm_stop.clone(), config.verbose);
+    }
 
     let outcome = loop {
         let Ok(msg) = rx.recv() else { break ended(EX_PROTOCOL, "The session ended") };
@@ -93,8 +101,37 @@ pub(crate) fn run(shared: &Arc<Shared>, rx: Receiver<LoopMsg>) -> Outcome {
             }
         }
     };
+    wm_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     server.stop();
     outcome
+}
+
+/// vintrdp's window manager, on its own thread: while another has the root
+/// it looks again now and then, and takes over once that one has gone.
+fn start_wm(at: std::net::SocketAddr, secret: Vec<u8>, stop: Arc<std::sync::atomic::AtomicBool>, verbose: bool) {
+    use std::sync::atomic::Ordering;
+    let spawned = std::thread::Builder::new().name("x11-wm".into()).spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            match vintrdp_x11::wm::run(at, &secret, &stop) {
+                Ok(vintrdp_x11::wm::Ended::Stopped) => break,
+                Ok(vintrdp_x11::wm::Ended::GaveWay) => {
+                    if verbose {
+                        eprintln!("vintrdp: X11: another window manager has the windows");
+                    }
+                }
+                Err(e) => eprintln!("vintrdp: X11: the window manager stopped: {e}"),
+            }
+            for _ in 0..30 {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("vintrdp: X11: no window manager: {e}");
+    }
 }
 
 /// Front-end input as the X server takes it: PC scancodes become keycodes

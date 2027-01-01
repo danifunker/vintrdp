@@ -28,7 +28,7 @@ use crate::{Host, InputEvent, Settings};
 
 pub(crate) enum Msg {
     /// A client sent its connection setup.
-    Connect { conn: u64, order: Order, major: u16, out: crate::Out, stream: crate::Stream, local: bool, big: Arc<AtomicBool> },
+    Connect { conn: u64, order: Order, major: u16, out: crate::Out, stream: crate::Stream, local: bool, big: Arc<AtomicBool>, builtin: bool },
     /// A whole request, its length field meaningless (BIG-REQUESTS).
     Request { conn: u64, req: Vec<u8> },
     Gone { conn: u64 },
@@ -123,6 +123,8 @@ pub struct Client {
     /// SetCloseDownMode: 0 Destroy, 1 RetainPermanent, 2 RetainTemporary.
     pub close_down: u8,
     pub save_set: Vec<u32>,
+    /// vintrdp's own window manager (see `Settings::builtin_wm`).
+    pub builtin_wm: bool,
 }
 
 impl Client {
@@ -307,7 +309,7 @@ pub(crate) fn run(rx: Receiver<Msg>, tx: SyncSender<Msg>, settings: Settings, ho
         let mut next = Some(msg);
         while let Some(msg) = next.take() {
             match msg {
-                Msg::Connect { conn, order, major, out, stream, local, big } => state.connect(conn, order, major, out, stream, local, big),
+                Msg::Connect { conn, order, major, out, stream, local, big, builtin } => state.connect(conn, order, major, out, stream, local, big, builtin),
                 Msg::Request { conn, req } => state.request(conn, req),
                 Msg::Gone { conn } => state.gone(conn),
                 Msg::Input(ev) => {
@@ -497,7 +499,8 @@ impl State {
         self.host.updated();
     }
 
-    fn connect(&mut self, conn: u64, order: Order, major: u16, out: crate::Out, stream: crate::Stream, local: bool, big: Arc<AtomicBool>) {
+    #[allow(clippy::too_many_arguments)]
+    fn connect(&mut self, conn: u64, order: Order, major: u16, out: crate::Out, stream: crate::Stream, local: bool, big: Arc<AtomicBool>, builtin: bool) {
         let free = (1..=MAX_CLIENTS).find(|s| !self.clients.contains_key(s) && !self.retained.contains_key(s));
         let failure = if major != 11 {
             Some("protocol version mismatch")
@@ -512,15 +515,29 @@ impl State {
         }
         let slot = free.unwrap();
         let _ = out.send(self.setup(order, slot));
-        self.clients.insert(slot, Client { conn, order, seq: 0, out, stream, local, big, close_down: 0, save_set: Vec::new() });
+        self.clients.insert(slot, Client { conn, order, seq: 0, out, stream, local, big, close_down: 0, save_set: Vec::new(), builtin_wm: builtin });
         self.conns.insert(conn, slot);
-        self.host.clients(self.clients.len());
+        self.host.clients(self.client_count());
         if !self.opened {
             self.opened = true;
             if let Some(x) = &self.xdmcp {
                 let _ = x.send(xdmcp::Event::Opened);
             }
         }
+    }
+
+    /// The clients, less vintrdp's own window manager: what the title counts.
+    fn client_count(&self) -> usize {
+        self.clients.values().filter(|c| !c.builtin_wm).count()
+    }
+
+    /// Another window manager wants the root: vintrdp's own gives way. Its
+    /// connection closes, and its save set puts the windows it managed back.
+    pub(crate) fn builtin_wm_gives_way(&mut self, slot: u32) {
+        let Some(c) = self.clients.get(&slot).filter(|c| c.builtin_wm) else { return };
+        let conn = c.conn;
+        c.stream.shutdown();
+        self.gone(conn);
     }
 
     fn gone(&mut self, conn: u64) {
@@ -549,7 +566,7 @@ impl State {
         } else {
             self.retained.insert(slot, c.close_down);
         }
-        self.host.clients(self.clients.len());
+        self.host.clients(self.client_count());
         // XDMCP: the session's over, or may be.
         if self.xdmcp.is_some() && self.opened {
             if self.clients.is_empty() {
@@ -569,7 +586,9 @@ impl State {
         while parent != ROOT && parent >> ID_BITS == slot {
             parent = self.windows[&parent].parent;
         }
-        let ctx = Ctx { order: Order::Lsb, seq: 0, data: 0, slot: 0, major: 0, minor: 0 };
+        // As the client that's going, as X.org does: its own redirect (a
+        // window manager's) doesn't catch the map, so the window shows.
+        let ctx = Ctx { order: Order::Lsb, seq: 0, data: 0, slot, major: 0, minor: 0 };
         if parent != win.parent {
             let (x, y) = {
                 let p = &self.windows[&parent];
@@ -1432,6 +1451,7 @@ mod tests {
             font_path: Vec::new(),
             primary: false,
             visual: Default::default(),
+            builtin_wm: None,
             verbose: false,
         };
         let mut state = State::new(settings, Box::new(Nothing));
@@ -1444,7 +1464,7 @@ mod tests {
         let (out, rx) = crate::Out::for_test();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = crate::Stream::Tcp(std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap());
-        state.clients.insert(slot, Client { conn: slot as u64, order: Order::Lsb, seq: 1, out, stream, local, big: Arc::default(), close_down: 0, save_set: Vec::new() });
+        state.clients.insert(slot, Client { conn: slot as u64, order: Order::Lsb, seq: 1, out, stream, local, big: Arc::default(), close_down: 0, save_set: Vec::new(), builtin_wm: false });
         rx
     }
 
@@ -1571,6 +1591,7 @@ mod tests {
             font_path: Vec::new(),
             primary: false,
             visual: Default::default(),
+            builtin_wm: None,
             verbose: false,
         };
         let mut state = State::new(settings, Box::new(Nothing));
@@ -1578,7 +1599,7 @@ mod tests {
         let (out, _rx) = crate::Out::for_test();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = crate::Stream::Tcp(std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap());
-        state.clients.insert(1, Client { conn: 1, order: Order::Lsb, seq: 1, out, stream, local: true, big: Arc::default(), close_down: 0, save_set: Vec::new() });
+        state.clients.insert(1, Client { conn: 1, order: Order::Lsb, seq: 1, out, stream, local: true, big: Arc::default(), close_down: 0, save_set: Vec::new(), builtin_wm: false });
         let body = [0u8; 64];
         let missing: Vec<u8> = (1..=127)
             .filter(|&op| {
