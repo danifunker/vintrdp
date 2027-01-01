@@ -102,6 +102,11 @@ struct Ui {
     last_thumbnail: Cell<Option<Instant>>,
     /// Until the first screen: "Connecting to name…", over the progress window.
     connecting: RefCell<Option<String>>,
+    /// Scale the session to the window (`-S`, "Scale to window"); else 1:1.
+    scale: bool,
+    /// `-G` gave the window its own size: the session's doesn't change it.
+    /// GTK 4 has no way to place a window, so its place is the system's.
+    sized: bool,
 }
 
 thread_local! {
@@ -288,9 +293,11 @@ fn handle_event(event: Event) {
             if ui.connecting.borrow_mut().take().is_some() {
                 hide_progress();
             }
-            ui.area.set_content_width(width as i32);
-            ui.area.set_content_height(height as i32);
-            ui.window.set_default_size(width as i32, height as i32);
+            if !ui.sized {
+                ui.area.set_content_width(width as i32);
+                ui.area.set_content_height(height as i32);
+                ui.window.set_default_size(width as i32, height as i32);
+            }
             ui.area.queue_draw();
         }
         Event::Updated => {
@@ -355,8 +362,11 @@ fn make_cursor(shape: &CursorShape) -> Option<gdk::Cursor> {
 }
 
 /// Where the framebuffer goes inside the widget: (x, y, scale).
-fn fit(area_w: f64, area_h: f64, fb_w: usize, fb_h: usize) -> (f64, f64, f64) {
-    let scale = (area_w / fb_w as f64).min(area_h / fb_h as f64);
+fn fit(ui: &Ui, area_w: f64, area_h: f64, fb_w: usize, fb_h: usize) -> (f64, f64, f64) {
+    let fits = (area_w / fb_w as f64).min(area_h / fb_h as f64);
+    // Scaling off is 1:1, but never cut off: with no scroll bars, a window
+    // smaller than the session still shows all of it, smaller.
+    let scale = if ui.scale { fits } else { fits.min(1.0) };
     ((area_w - fb_w as f64 * scale) / 2.0, (area_h - fb_h as f64 * scale) / 2.0, scale)
 }
 
@@ -386,7 +396,7 @@ fn draw(ui: &Ui, cr: &cairo::Context, width: i32, height: i32) {
     let Some(Some((fw, fh))) = copied else { return };
     let slot = ui.surface.borrow();
     let Some(surface) = slot.as_ref() else { return };
-    let (x, y, scale) = fit(width as f64, height as f64, fw, fh);
+    let (x, y, scale) = fit(ui, width as f64, height as f64, fw, fh);
     let _ = cr.save();
     cr.translate(x, y);
     cr.scale(scale, scale);
@@ -400,7 +410,7 @@ fn draw(ui: &Ui, cr: &cairo::Context, width: i32, height: i32) {
 fn to_session(ui: &Ui, x: f64, y: f64) -> Option<(u16, u16)> {
     let (aw, ah) = (ui.area.width() as f64, ui.area.height() as f64);
     ui.session.get()?.with_framebuffer(|fw, fh, _| {
-        let (ox, oy, scale) = fit(aw, ah, fw, fh);
+        let (ox, oy, scale) = fit(ui, aw, ah, fw, fh);
         (((x - ox) / scale).clamp(0.0, fw as f64 - 1.0) as u16, ((y - oy) / scale).clamp(0.0, fh as f64 - 1.0) as u16)
     })
 }
@@ -421,7 +431,7 @@ fn warp_pointer(ui: &Ui, x: i32, y: i32) {
     let (aw, ah) = (ui.area.width() as f64, ui.area.height() as f64);
     let Some((px, py)) = ui.session.get().and_then(|s| {
         s.with_framebuffer(|fw, fh, _| {
-            let (ox, oy, scale) = fit(aw, ah, fw, fh);
+            let (ox, oy, scale) = fit(ui, aw, ah, fw, fh);
             // The middle of the session pixel.
             (ox + (x.clamp(0, fw as i32 - 1) as f64 + 0.5) * scale, oy + (y.clamp(0, fh as i32 - 1) as f64 + 0.5) * scale)
         })
@@ -700,6 +710,11 @@ fn start_session(config: Config, saved_id: Option<String>) {
         .focusable(true)
         .build();
     let window = gtk::Window::builder().title(config.window_title()).child(&area).build();
+    if let Some(g) = config.window {
+        area.set_content_width(1);
+        area.set_content_height(1);
+        window.set_default_size(g.width as i32, g.height as i32);
+    }
     let ui = Rc::new(Ui {
         window: window.clone(),
         area: area.clone(),
@@ -710,6 +725,8 @@ fn start_session(config: Config, saved_id: Option<String>) {
         inside: Cell::new(false),
         last_thumbnail: Cell::new(None),
         connecting: RefCell::new(None),
+        scale: config.scale,
+        sized: config.window.is_some(),
     });
     UI.with(|slot| {
         let _ = slot.set(ui.clone());
@@ -768,6 +785,7 @@ struct Fields {
     sound: gtk::CheckButton,
     fallback: gtk::CheckButton,
     encryption: gtk::CheckButton,
+    scale: gtk::CheckButton,
     /// "None", then the local printers (launch::printer_choices).
     printer: gtk::DropDown,
     printer_choices: RefCell<Vec<String>>,
@@ -805,6 +823,7 @@ impl Fields {
         self.sound.set_active(form.sound);
         self.fallback.set_active(form.fallback_rdp4);
         self.encryption.set_active(form.encryption);
+        self.scale.set_active(form.scale);
         self.save_password.set_active(form.save_password);
         self.share.set_text(&form.share);
         self.ports.set_text(&form.ports);
@@ -843,6 +862,7 @@ impl Fields {
             sound: self.sound.is_active(),
             fallback_rdp4: self.fallback.is_active(),
             encryption: self.encryption.is_active(),
+            scale: self.scale.is_active(),
             save_password: self.save_password.is_active(),
             picture: if picture == 0 { Picture::Screen } else { Picture::Monitor },
             color: if picture > 0 { picture - 1 } else { self.color.get() },
@@ -1174,12 +1194,12 @@ const ROW_PASSWORD: usize = 3;
 const ROW_SAVE_PASSWORD: usize = 4;
 const ROW_DOMAIN: usize = 5;
 /// Display, Visual, Allow hosts, Font path.
-const ROW_X11_FIRST: usize = 9;
-const ROW_X11_LAST: usize = 12;
-const ROW_DEPTH: usize = 13;
-const ROW_FOLDER: usize = 16;
-const ROW_PRINTER: usize = 17;
-const ROW_PORTS: usize = 18;
+const ROW_X11_FIRST: usize = 10;
+const ROW_X11_LAST: usize = 13;
+const ROW_DEPTH: usize = 14;
+const ROW_FOLDER: usize = 17;
+const ROW_PRINTER: usize = 18;
+const ROW_PORTS: usize = 19;
 
 fn show_manager() {
     let entry = || gtk::Entry::builder().hexpand(true).build();
@@ -1216,6 +1236,7 @@ fn show_manager() {
         sound: gtk::CheckButton::with_label("Sound"),
         fallback: gtk::CheckButton::with_label("RDP 4 fallback"),
         encryption: gtk::CheckButton::with_label("Encryption"),
+        scale: gtk::CheckButton::with_label("Scale to window"),
         printer: strings(vec![launch::NO_PRINTER]),
         printer_choices: RefCell::new(vec![launch::NO_PRINTER.to_string()]),
         ports: entry(),
@@ -1266,7 +1287,7 @@ fn show_manager() {
     options_row.append(&fields.fallback);
     options_row.append(&fields.encryption);
     options_row.append(&fields.x11_primary);
-    let rows: [(&str, &gtk::Widget); 20] = [
+    let rows: [(&str, &gtk::Widget); 21] = [
         ("Name", fields.name.upcast_ref()),
         ("Computer", computer_row.upcast_ref()),
         ("User name", fields.user.upcast_ref()),
@@ -1275,6 +1296,7 @@ fn show_manager() {
         ("Domain", fields.domain.upcast_ref()),
         ("Size", fields.slider.upcast_ref()),
         ("", size_row.upcast_ref()),
+        ("", fields.scale.upcast_ref()),
         ("Server", fields.server.upcast_ref()),
         ("Display", fields.x11_display.upcast_ref()),
         ("Visual", fields.x11_visual.upcast_ref()),

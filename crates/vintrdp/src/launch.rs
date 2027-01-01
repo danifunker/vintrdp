@@ -307,6 +307,8 @@ pub struct Form {
     /// Ask for RDP's own encryption. Off reaches servers that have none
     /// (ntrdps); a server that needs it still gets it, after a retry.
     pub encryption: bool,
+    /// Scale the session to the window; see [`Config::scale`].
+    pub scale: bool,
     /// A local folder to show the server as `\\\\tsclient\\Shared`; empty for none.
     pub share: String,
     /// A local printer to offer the server; empty for none.
@@ -345,6 +347,7 @@ impl Default for Form {
             sound: true,
             fallback_rdp4: true,
             encryption: true,
+            scale: true,
             share: String::new(),
             printer: String::new(),
             ports: String::new(),
@@ -539,6 +542,7 @@ impl Form {
             sound: self.sound && self.server.has_sound(),
             fallback_rdp4: self.fallback_rdp4,
             encryption: self.encryption,
+            scale: self.scale,
             version: self.server.version(),
             disks,
             printers,
@@ -587,6 +591,8 @@ pub struct Saved {
     pub fallback_rdp4: bool,
     #[serde(default = "enabled")]
     pub encryption: bool,
+    #[serde(default = "enabled")]
+    pub scale: bool,
     #[serde(default)]
     pub printer: String,
     #[serde(default)]
@@ -631,6 +637,7 @@ impl Saved {
             sound: true,
             fallback_rdp4: true,
             encryption: true,
+            scale: true,
             printer: String::new(),
             ports: String::new(),
             x11_display: String::new(),
@@ -681,6 +688,7 @@ impl Saved {
             sound: self.sound,
             fallback_rdp4: self.fallback_rdp4,
             encryption: self.encryption,
+            scale: self.scale,
             printer: self.printer.clone(),
             ports: self.ports.clone(),
             x11_display: self.x11_display.clone(),
@@ -701,6 +709,7 @@ impl Saved {
             sound: form.sound,
             fallback_rdp4: form.fallback_rdp4,
             encryption: form.encryption,
+            scale: form.scale,
             printer: form.printer.trim().to_string(),
             ports: form.ports.trim().to_string(),
             x11_display: form.x11_display.trim().to_string(),

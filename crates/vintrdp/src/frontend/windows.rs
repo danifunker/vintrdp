@@ -36,7 +36,7 @@ use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST,
 use windows::core::{BOOL, HRESULT, PCWSTR, PWSTR, w};
 
 use vintrdp_core::scancode::{self, Scancode};
-use vintrdp_core::{Config, CursorShape, Event, Frontend, MouseButton, Session};
+use vintrdp_core::{Config, CursorShape, Event, Frontend, MouseButton, Session, WindowGeometry};
 
 use crate::launch::{self, DEPTHS, Form, MONITORS, Picture, ServerKind, Rgba, SIZES, Store, TileImage, decode_png, remember, size_index, size_label};
 use crate::win32;
@@ -344,6 +344,10 @@ struct SessionUi {
     bar: Option<HWND>,
     /// Until the first screen: "Connecting to name…", over the progress window.
     connecting: Option<String>,
+    /// `-G`: the window's size and place, used once instead of the session's size.
+    geometry: Option<WindowGeometry>,
+    /// The window is where `-G` put it: the session's size no longer moves it.
+    placed: bool,
 }
 
 thread_local! {
@@ -414,6 +418,28 @@ impl Frontend for WinFrontend {
     }
 }
 
+/// The pointer is over the session window's client area, with nothing (a
+/// menu, another window) in front of it there.
+unsafe fn pointer_over_session(hwnd: HWND) -> bool {
+    let mut point = POINT::default();
+    if GetCursorPos(&mut point).is_err() || WindowFromPoint(point) != hwnd {
+        return false;
+    }
+    let mut client = RECT::default();
+    let _ = GetClientRect(hwnd, &mut client);
+    ScreenToClient(hwnd, &mut point).as_bool() && point.x >= 0 && point.y >= 0 && point.x < client.right && point.y < client.bottom
+}
+
+/// The application icon for a window's title bar and Alt+Tab, at the sizes
+/// the system asks for (the class icon alone can leave the title bar bare).
+unsafe fn set_icons(hwnd: HWND) {
+    for (which, w, h) in [(ICON_SMALL, SM_CXSMICON, SM_CYSMICON), (ICON_BIG, SM_CXICON, SM_CYICON)] {
+        if let Ok(icon) = LoadImageW(Some(instance()), PCWSTR(1 as *const u16), IMAGE_ICON, GetSystemMetrics(w), GetSystemMetrics(h), LR_DEFAULTCOLOR) {
+            send(hwnd, WM_SETICON, which as usize, icon.0 as isize);
+        }
+    }
+}
+
 fn handle_event(event: Event) {
     let Some(hwnd) = with_session(|ui| ui.hwnd) else { return };
     // SAFETY: on the UI thread, with our own window.
@@ -444,9 +470,9 @@ fn handle_event(event: Event) {
                 if let Some(session) = current_session() {
                     let cursor = make_cursor(&session.cursor());
                     with_session(|ui| ui.cursor = cursor);
-                    let mut point = POINT::default();
-                    let mut rect = RECT::default();
-                    if GetCursorPos(&mut point).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
+                    // Only over the session itself: over the title bar, its menu or
+                    // another window the pointer isn't ours to change.
+                    if pointer_over_session(hwnd) {
                         SetCursor(Some(cursor));
                     }
                 }
@@ -544,24 +570,47 @@ unsafe fn get_clipboard(hwnd: HWND) -> Option<String> {
 }
 
 /// The window that shows the whole session, kept within the work area (the screen less
-/// the taskbar). A session as big as the screen doesn't fit with the window's frame; it
-/// is then scaled down, or with "Scale to window" off shown at 1:1 with scroll bars
-/// (see `place`).
+/// the taskbar). A session as big as the screen doesn't fit with the window's frame: with
+/// "Scale to window" the window is then made smaller in the session's shape, so it shows
+/// without black bars; without, it's shown at 1:1 with scroll bars (see `place`). `-G`
+/// sizes and places the window instead, once.
 unsafe fn size_session_window(hwnd: HWND, width: i32, height: i32) {
-    if is_fullscreen() {
+    if is_fullscreen() || with_session(|ui| ui.placed) == Some(true) {
         update_session_scroll(hwnd);
         return;
     }
     let dpi = dpi_of(hwnd);
-    let mut rect = RECT { left: 0, top: 0, right: width * dpi / 96, bottom: height * dpi / 96 };
-    adjust_window_rect(&mut rect, WS_OVERLAPPEDWINDOW, dpi);
     let mut work = RECT::default();
     let found = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut work as *mut RECT).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok();
     if !found || work.right <= work.left || work.bottom <= work.top {
         work = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
     }
     let (work_w, work_h) = (work.right - work.left, work.bottom - work.top);
-    let (w, h) = ((rect.right - rect.left).min(work_w), (rect.bottom - rect.top).min(work_h));
+    let frame = |client_w: i32, client_h: i32| {
+        let mut rect = RECT { left: 0, top: 0, right: client_w, bottom: client_h };
+        adjust_window_rect(&mut rect, WS_OVERLAPPEDWINDOW, dpi);
+        (rect.right - rect.left, rect.bottom - rect.top)
+    };
+    if let Some(g) = with_session(|ui| ui.geometry.take()).flatten() {
+        // Screen pixels, as X11 programs' -geometry has them: the client area.
+        let (w, h) = frame(g.width as i32, g.height as i32);
+        let x = g.x.map_or(work.left + (work_w - w) / 2, |o| o.place(work.left, work_w, w));
+        let y = g.y.map_or(work.top + (work_h - h) / 2, |o| o.place(work.top, work_h, h));
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        with_session(|ui| ui.placed = true);
+        update_session_scroll(hwnd);
+        return;
+    }
+    let (mut client_w, mut client_h) = (width * dpi / 96, height * dpi / 96);
+    let (mut w, mut h) = frame(client_w, client_h);
+    if (w > work_w || h > work_h) && SCALE_TO_WINDOW.load(Ordering::Relaxed) && client_w > 0 && client_h > 0 {
+        // The frame's share stays; the session's part shrinks in its own shape.
+        let (extra_w, extra_h) = (w - client_w, h - client_h);
+        let scale = ((work_w - extra_w) as f64 / client_w as f64).min((work_h - extra_h) as f64 / client_h as f64);
+        (client_w, client_h) = ((client_w as f64 * scale) as i32, (client_h as f64 * scale) as i32);
+        (w, h) = frame(client_w, client_h);
+    }
+    let (w, h) = (w.min(work_w), h.min(work_h));
     let (x, y) = (work.left + (work_w - w) / 2, work.top + (work_h - h) / 2);
     let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     update_session_scroll(hwnd);
@@ -603,19 +652,26 @@ unsafe fn start_session(mut config: Config, saved_id: Option<String>) {
             restore: None,
             bar: None,
             connecting: None,
+            geometry: config.window,
+            placed: false,
         });
     });
+    set_icons(hwnd);
+    SCALE_TO_WINDOW.store(config.scale, Ordering::Relaxed);
     let menu = GetSystemMenu(hwnd, false);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, FULLSCREEN_COMMAND, w!("&Full screen\tCtrl+Alt+Break"));
-    let checked = if SCALE_TO_WINDOW.load(Ordering::Relaxed) { MF_CHECKED } else { MF_UNCHECKED };
+    let checked = if config.scale { MF_CHECKED } else { MF_UNCHECKED };
     let _ = AppendMenuW(menu, MF_STRING | checked, SCALE_COMMAND, w!("&Scale to window"));
-    size_session_window(hwnd, config.width as i32, config.height as i32);
     if config.fullscreen {
-        // The session the size of the screen, shown at 1:1.
+        // The session the size of the screen. The window behind full screen
+        // has its shape, so leaving full screen shows it without black bars.
         let screen = monitor_rect(hwnd);
         (config.width, config.height) = ((screen.right - screen.left) as u32, (screen.bottom - screen.top) as u32);
+        size_session_window(hwnd, config.width as i32, config.height as i32);
         set_fullscreen(hwnd, true);
+    } else {
+        size_session_window(hwnd, config.width as i32, config.height as i32);
     }
     DragAcceptFiles(hwnd, true);
     let _ = ShowWindow(hwnd, SW_SHOW);
@@ -654,11 +710,11 @@ struct Fit {
 /// window, keeping its aspect ratio; off, it is shown at 1:1 with scroll bars.
 static SCALE_TO_WINDOW: AtomicBool = AtomicBool::new(true);
 
-/// With "Scale to window" the session fills the window either way; full screen only
-/// shrinks one too big for the screen, so a session the size of the screen stays 1:1.
+/// With "Scale to window" the session fills the window or the screen either way, keeping
+/// its shape; a session the size of the screen is 1:1 anyway.
 fn session_fit() -> Fit {
     let on = SCALE_TO_WINDOW.load(Ordering::Relaxed);
-    Fit { grow: on && !is_fullscreen(), shrink: on }
+    Fit { grow: on, shrink: on }
 }
 
 /// Where the framebuffer goes in the client area. When the client area holds all of it,
@@ -1475,6 +1531,7 @@ struct Controls {
     sound: HWND,
     fallback: HWND,
     encryption: HWND,
+    scale: HWND,
     folder_label: HWND,
     printer: HWND,
     printer_label: HWND,
@@ -1684,6 +1741,8 @@ unsafe fn show_manager() {
     let encryption = child(w!("BUTTON"), "Encryption", check, plain, 0, fx, row(12), 100, 22);
     // X11 has no Encryption, so its PRIMARY option takes that place.
     let x11_primary = child(w!("BUTTON"), "Share PRIMARY too", check, plain, 0, fx, row(12), 146, 22);
+    // Clear of both: every kind of server has a window to scale.
+    let scale = child(w!("BUTTON"), "Scale to window", check, plain, 0, fx + 150, row(12), 104, 22);
     let share = child(w!("EDIT"), "", edit_style, edge, 0, fx, row(13), fw - 86, 24);
     let choose = child(w!("BUTTON"), "Choose\u{2026}", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), plain, ID_FOLDER, fx + fw - 80, row(13), 80, 26);
     let printer = child(w!("COMBOBOX"), "", WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), plain, 0, fx, row(14), fw, 200);
@@ -1735,7 +1794,7 @@ unsafe fn show_manager() {
 
     let c = Controls {
         tiles, name, computer_label, computer, logon_labels, user, password, save_password, domain, slider, width, height, size_label: size_text, depth, server, picture, share, choose, clipboard, sound,
-        fallback, encryption, folder_label, printer, printer_label, ports, ports_label, licence_status, x11_labels, x11_display, x11_visual, x11_primary, x11_allow, x11_font_path,
+        fallback, encryption, scale, folder_label, printer, printer_label, ports, ports_label, licence_status, x11_labels, x11_display, x11_visual, x11_primary, x11_allow, x11_font_path,
     };
     MANAGER.with(|m| {
         *m.borrow_mut() = Some(Manager {
@@ -1755,6 +1814,7 @@ unsafe fn show_manager() {
     });
     apply_dpi(hwnd);
     theme::title_bar(hwnd);
+    set_icons(hwnd);
     theme::controls(hwnd);
 
     MGR_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -2120,6 +2180,7 @@ fn load_form(form: &Form) {
         send(c.sound, BM_SETCHECK, form.sound as usize, 0);
         send(c.fallback, BM_SETCHECK, form.fallback_rdp4 as usize, 0);
         send(c.encryption, BM_SETCHECK, form.encryption as usize, 0);
+        send(c.scale, BM_SETCHECK, form.scale as usize, 0);
         let picture = match form.picture {
             Picture::Screen => 0,
             Picture::Monitor => form.color % MONITORS.len() + 1,
@@ -2246,6 +2307,7 @@ fn read_form() -> Form {
             sound: send(c.sound, BM_GETCHECK, 0, 0) != 0,
             fallback_rdp4: send(c.fallback, BM_GETCHECK, 0, 0) != 0,
             encryption: send(c.encryption, BM_GETCHECK, 0, 0) != 0,
+            scale: send(c.scale, BM_GETCHECK, 0, 0) != 0,
             save_password: send(c.save_password, BM_GETCHECK, 0, 0) != 0,
             picture: if picture <= 0 { Picture::Screen } else { Picture::Monitor },
             color: if picture > 0 { picture as usize - 1 } else { color },

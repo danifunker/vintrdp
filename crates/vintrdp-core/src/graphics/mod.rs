@@ -426,7 +426,10 @@ impl Core {
             }
             FP_SYNCHRONIZE => Ok(()),
             FP_PTR_NULL => {
-                set_cursor(sink, CursorShape::Hidden);
+                // -M: the local pointer, always; the server hiding its own is no reason to hide ours.
+                if !self.params.local_cursor {
+                    set_cursor(sink, CursorShape::Hidden);
+                }
                 Ok(())
             }
             FP_PTR_DEFAULT => {
@@ -548,6 +551,7 @@ impl Core {
 
     fn system_pointer(&mut self, kind: u32, sink: &Sink) {
         match kind {
+            SYSPTR_NULL if self.params.local_cursor => {}
             SYSPTR_NULL => set_cursor(sink, CursorShape::Hidden),
             SYSPTR_DEFAULT => set_cursor(sink, CursorShape::Default),
             _ => warn(format_args!("unhandled system pointer {kind:#x}")),

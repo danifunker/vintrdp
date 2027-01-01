@@ -79,6 +79,13 @@ pub struct Config {
     /// Full screen (`-f`): the session the size of the screen, in a window without a
     /// frame over everything. Only the Windows front-end has it so far.
     pub fullscreen: bool,
+    /// Scale the session to the window (`-S on|off`), keeping its shape, with
+    /// black bars where the window's shape differs; off shows it pixel for
+    /// pixel. On by default.
+    pub scale: bool,
+    /// The window's size and place (`-G WxH[+X+Y]`), where the front end can
+    /// place it; None fits it to the session.
+    pub window: Option<WindowGeometry>,
     /// Colour depth: 8, 15, 16, 24 or 32. Forced to 8 for RDP 4.
     pub depth: u32,
     pub version: RdpVersion,
@@ -183,6 +190,8 @@ impl Default for Config {
             width: 1024,
             height: 768,
             fullscreen: false,
+            scale: true,
+            window: None,
             depth: 16,
             version: RdpVersion::Auto,
             encryption: true,
@@ -234,6 +243,8 @@ Usage: vintrdp [options] server[:port] | rdp://server[:port]
   -c DIR         working directory    -n NAME     client host name
   -g WxH         session size         -a DEPTH    colour depth (8/15/16/24/32)
   -f             full screen (Windows; Ctrl+Alt+Break switches)
+  -S on|off      scale the session to the window (default on)
+  -G WxH[+X+Y]   window size and place; -X, -Y count from the right, bottom
   -4 / -5        force RDP 4 / RDP 5 (default: RDP 5, falling back to RDP 4)
   -k LAYOUT      keyboard layout id, e.g. 0x409
   -T NAME        connection name         -0          attach to console session
@@ -278,7 +289,7 @@ impl Config {
             let mut chars = flag.chars();
             let opt = chars.next().unwrap();
             let inline: String = chars.collect();
-            let takes_value = "udscpngakTxrVwL".contains(opt);
+            let takes_value = "udscpngakTxrVwLSG".contains(opt);
             let value = if takes_value {
                 if !inline.is_empty() {
                     inline
@@ -299,6 +310,14 @@ impl Config {
                 'c' => c.directory = value,
                 'n' => c.hostname = Some(value),
                 'g' => (c.width, c.height) = parse_geometry(&value)?,
+                'S' => {
+                    c.scale = match value.to_ascii_lowercase().as_str() {
+                        "on" | "yes" | "1" => true,
+                        "off" | "no" | "0" => false,
+                        _ => return Err(format!("-S takes on or off, not {value}")),
+                    }
+                }
+                'G' => c.window = Some(WindowGeometry::parse(&value)?),
                 'a' => {
                     depth_given = true;
                     c.depth = value.parse().map_err(|_| format!("bad colour depth {value}"))?;
@@ -439,6 +458,62 @@ fn parse_int(s: &str) -> Result<u32, String> {
         None => s.parse(),
     };
     r.map_err(|_| format!("bad number {s}"))
+}
+
+/// Where a window goes (`-G`), as X11 programs' `-geometry` has it:
+/// `WxH`, then optionally `+X+Y`, where a minus counts from the right or
+/// bottom edge of the screen to the window's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowGeometry {
+    pub width: u32,
+    pub height: u32,
+    pub x: Option<Offset>,
+    pub y: Option<Offset>,
+}
+
+/// One coordinate of [`WindowGeometry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offset {
+    /// From the screen's left or top edge to the window's.
+    Start(i32),
+    /// From the screen's right or bottom edge to the window's.
+    End(i32),
+}
+
+impl Offset {
+    /// Where the window starts along a screen from `origin`, `screen` long,
+    /// for a window `size` long.
+    pub fn place(self, origin: i32, screen: i32, size: i32) -> i32 {
+        match self {
+            Offset::Start(d) => origin + d,
+            Offset::End(d) => origin + screen - size - d,
+        }
+    }
+}
+
+impl WindowGeometry {
+    pub fn parse(s: &str) -> Result<WindowGeometry, String> {
+        let bad = || format!("expected WIDTHxHEIGHT or WIDTHxHEIGHT+X+Y, got {s}");
+        let split = s.find(['+', '-']).unwrap_or(s.len());
+        let (size, place) = s.split_at(split);
+        let (w, h) = size.split_once('x').ok_or_else(bad)?;
+        let (width, height): (u32, u32) = (w.parse().map_err(|_| bad())?, h.parse().map_err(|_| bad())?);
+        if !(100..=16384).contains(&width) || !(100..=16384).contains(&height) {
+            return Err(format!("window size {size} out of range"));
+        }
+        let (x, y) = if place.is_empty() {
+            (None, None)
+        } else {
+            // Two signed numbers: "+10-20" is x +10, y -20.
+            let second = place[1..].find(['+', '-']).map(|i| i + 1).ok_or_else(bad)?;
+            let offset = |p: &str| -> Result<Offset, String> {
+                let n: i32 = p[1..].parse().map_err(|_| bad())?;
+                Ok(if p.starts_with('-') { Offset::End(n) } else { Offset::Start(n) })
+            };
+            (Some(offset(&place[..second])?), Some(offset(&place[second..])?))
+        };
+        Ok(WindowGeometry { width, height, x, y })
+    }
 }
 
 fn parse_geometry(s: &str) -> Result<(u32, u32), String> {
@@ -825,6 +900,27 @@ mod tests {
         assert!(Config::from_args(["-u"]).is_err());
         assert!(Config::from_args(Vec::<String>::new()).is_err());
     }
+    #[test]
+    fn scale_and_window() {
+        assert!(Config::from_args(["h"]).unwrap().scale);
+        assert!(!Config::from_args(["-S", "off", "h"]).unwrap().scale);
+        assert!(Config::from_args(["-Son", "h"]).unwrap().scale);
+        assert!(Config::from_args(["-S", "maybe", "h"]).is_err());
+        let g = |s: &str| WindowGeometry::parse(s);
+        assert_eq!(g("800x600").unwrap(), WindowGeometry { width: 800, height: 600, x: None, y: None });
+        assert_eq!(g("800x600+10+20").unwrap().x, Some(Offset::Start(10)));
+        let corner = g("640x480-0-5").unwrap();
+        assert_eq!((corner.x, corner.y), (Some(Offset::End(0)), Some(Offset::End(5))));
+        assert_eq!(g("640x480+5-5").unwrap().y, Some(Offset::End(5)));
+        for bad in ["800", "800x", "x600", "800x600+10", "800x600+a+b", "50x50"] {
+            assert!(g(bad).is_err(), "{bad}");
+        }
+        // The right edge 0 from the screen's: a 640-wide window on a 1920 screen at 0.
+        assert_eq!(Offset::End(0).place(0, 1920, 640), 1280);
+        assert_eq!(Offset::Start(10).place(100, 1920, 640), 110);
+        assert_eq!(Config::from_args(["-G", "1280x720-10+0", "h"]).unwrap().window.unwrap().width, 1280);
+    }
+
     #[test]
     fn fullscreen() {
         assert!(Config::from_args(["-f", "h"]).unwrap().fullscreen);

@@ -118,6 +118,8 @@ fn start_session(mtm: MainThreadMarker, config: Config, saved_id: Option<String>
     let title = config.window_title();
     view.ivars().title.replace(title.strip_suffix(" - vintrdp").unwrap_or(&title).to_string());
     view.ivars().server.replace(config.server.to_ascii_lowercase());
+    view.ivars().scale.set(config.scale);
+    view.ivars().geometry.set(config.window);
     let window = make_window(mtm, &view, &config);
     SESSIONS.with(|s| s.borrow_mut().push(SessionWindow { id, window, view: view.clone() }));
     update_manager_status();
@@ -142,8 +144,13 @@ fn session_connected(window: &NSWindow, view: &RdpView) {
     view.ivars().connected.set(true);
     // The progress sheet goes before the manager goes to the Dock.
     update_manager_status();
-    window.center();
-    CASCADE.set(window.cascadeTopLeftFromPoint(CASCADE.get()));
+    match view.ivars().geometry.get() {
+        Some(g) => place_window(window, g),
+        None => {
+            window.center();
+            CASCADE.set(window.cascadeTopLeftFromPoint(CASCADE.get()));
+        }
+    }
     NSApplication::sharedApplication(mtm).activate();
     window.makeKeyAndOrderFront(None);
     window.makeFirstResponder(Some(view));
@@ -157,6 +164,20 @@ fn session_connected(window: &NSWindow, view: &RdpView) {
         });
     }
     update_manager_status();
+}
+
+/// `-G`: the window's content size, and its place on its screen's visible part
+/// (less the menu bar and Dock), counted from the top left as X11 has it.
+fn place_window(window: &NSWindow, g: vintrdp_core::WindowGeometry) {
+    window.setContentSize(NSSize::new(g.width as f64, g.height as f64));
+    let frame = window.frame();
+    let Some(visible) = window.screen().or_else(|| NSScreen::mainScreen(MainThreadMarker::from(window))).map(|s| s.visibleFrame()) else { return };
+    let (fw, fh) = (frame.size.width as i32, frame.size.height as i32);
+    let (vx, vy, vw, vh) = (visible.origin.x as i32, visible.origin.y as i32, visible.size.width as i32, visible.size.height as i32);
+    let x = g.x.map_or(vx + (vw - fw) / 2, |o| o.place(vx, vw, fw));
+    let top = g.y.map_or((vh - fh) / 2, |o| o.place(0, vh, fh));
+    // AppKit counts up from the bottom.
+    window.setFrameOrigin(NSPoint::new(x as f64, (vy + vh - top - fh) as f64));
 }
 
 /// A session's window has closed and its session has finished (`code` is
@@ -257,9 +278,12 @@ fn handle_event(id: u64, event: Event) {
     let Some((window, view)) = find_session(id) else { return };
     match event {
         Event::Resized { width, height } => {
-            let size = NSSize::new(width as f64, height as f64);
-            window.setContentSize(size);
-            window.setContentAspectRatio(size);
+            // `-G` gave the window its own size.
+            if view.ivars().geometry.get().is_none() {
+                let size = NSSize::new(width as f64, height as f64);
+                window.setContentSize(size);
+                window.setContentAspectRatio(size);
+            }
             if !view.ivars().connected.get() && !view.ivars().closed.get() {
                 session_connected(&window, &view);
             }
@@ -368,6 +392,10 @@ struct ViewIvars {
     closed: Cell<bool>,
     /// The session has ended (the window may still be open).
     ended: Cell<bool>,
+    /// Scale the session to the window (`-S`, "Scale to window"); else 1:1.
+    scale: Cell<bool>,
+    /// `-G`: the window's size and place, instead of the session's size.
+    geometry: Cell<Option<vintrdp_core::WindowGeometry>>,
     redraw_queued: Arc<AtomicBool>,
     last_thumbnail: Cell<Option<Instant>>,
     /// A Command key is down with nothing pressed since: let go, it's a tap
@@ -685,7 +713,10 @@ impl RdpView {
     /// Where the framebuffer is drawn inside the view, and its scale.
     fn fit(&self, fb_w: usize, fb_h: usize) -> (NSRect, f64) {
         let b = self.bounds();
-        let scale = (b.size.width / fb_w as f64).min(b.size.height / fb_h as f64);
+        let fits = (b.size.width / fb_w as f64).min(b.size.height / fb_h as f64);
+        // Scaling off is 1:1, but never cut off: with no scroll bars, a window
+        // smaller than the session still shows all of it, smaller.
+        let scale = if self.ivars().scale.get() { fits } else { fits.min(1.0) };
         let (w, h) = (fb_w as f64 * scale, fb_h as f64 * scale);
         let origin = NSPoint::new((b.size.width - w) / 2.0, (b.size.height - h) / 2.0);
         (NSRect::new(origin, NSSize::new(w, h)), scale)
@@ -1381,6 +1412,7 @@ struct Fields {
     sound: Retained<NSButton>,
     fallback: Retained<NSButton>,
     encryption: Retained<NSButton>,
+    scale: Retained<NSButton>,
     /// "None", then the local printers (launch::printer_choices).
     printer: Retained<NSPopUpButton>,
     ports: Retained<NSTextField>,
@@ -1404,13 +1436,13 @@ const ROW_PASSWORD: usize = 3;
 const ROW_SAVE_PASSWORD: usize = 4;
 const ROW_DOMAIN: usize = 5;
 /// Display, Visual, Allow hosts, Font path.
-const ROW_X11: [usize; 4] = [9, 10, 11, 12];
-const ROW_DEPTH: usize = 13;
+const ROW_X11: [usize; 4] = [10, 11, 12, 13];
+const ROW_DEPTH: usize = 14;
 /// Sound, RDP 4 fallback and Share PRIMARY.
-const ROW_OPTIONS2: usize = 16;
-const ROW_FOLDER: usize = 17;
-const ROW_PRINTER: usize = 18;
-const ROW_PORTS: usize = 19;
+const ROW_OPTIONS2: usize = 17;
+const ROW_FOLDER: usize = 18;
+const ROW_PRINTER: usize = 19;
+const ROW_PORTS: usize = 20;
 
 /// A built-in picture as an NSImage (decoded once per index).
 fn monitor_image(index: usize) -> Retained<NSImage> {
@@ -1465,6 +1497,7 @@ impl Fields {
             sound: checkbox("Sound"),
             fallback: checkbox("RDP 4 fallback"),
             encryption: checkbox("Encryption"),
+            scale: checkbox("Scale to window"),
             printer: popup(),
             ports: text(),
             x11_display: text(),
@@ -1546,9 +1579,9 @@ impl Fields {
         size_row.setSpacing(6.0);
 
         // Row order: see the ROW_ constants.
-        let labels = ["Name", "", "User name", "Password", "", "Domain", "Size", "", "Server", "Display", "Visual", "Allow hosts", "Font path", "Colours", "Picture", "Options", "", "Folder", "Printer", "Ports", "License"].map(label);
-        let cells: [&NSView; 21] = [
-            &f.name, &computer_row, &f.user, &f.password, &f.save_password, &f.domain, &f.size_slider, &size_row, &f.server,
+        let labels = ["Name", "", "User name", "Password", "", "Domain", "Size", "", "", "Server", "Display", "Visual", "Allow hosts", "Font path", "Colours", "Picture", "Options", "", "Folder", "Printer", "Ports", "License"].map(label);
+        let cells: [&NSView; 22] = [
+            &f.name, &computer_row, &f.user, &f.password, &f.save_password, &f.domain, &f.size_slider, &size_row, &f.scale, &f.server,
             &f.x11_display, &f.x11_visual, &f.x11_allow, &f.x11_font_path,
             &f.depth, &f.picture, &options_row, &options_row2, &share_row, &f.printer, &f.ports, &licence_row,
         ];
@@ -1598,6 +1631,7 @@ impl Fields {
         self.sound.setState(on(form.sound));
         self.fallback.setState(on(form.fallback_rdp4));
         self.encryption.setState(on(form.encryption));
+        self.scale.setState(on(form.scale));
         self.x11_primary.setState(on(form.x11_primary));
         self.save_password.setState(if form.save_password { NSControlStateValueOn } else { NSControlStateValueOff });
         self.color.set(form.color);
@@ -1632,6 +1666,7 @@ impl Fields {
             sound: self.sound.state() == NSControlStateValueOn,
             fallback_rdp4: self.fallback.state() == NSControlStateValueOn,
             encryption: self.encryption.state() == NSControlStateValueOn,
+            scale: self.scale.state() == NSControlStateValueOn,
             save_password: self.save_password.state() == NSControlStateValueOn,
             picture: if self.picture.indexOfSelectedItem() <= 0 { Picture::Screen } else { Picture::Monitor },
             color: match self.picture.indexOfSelectedItem() {

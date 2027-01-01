@@ -111,6 +111,8 @@ vintrdp also works from the command line, with rdesktop's options:
 ```sh
 vintrdp -u admin myserver          # connect, newest protocol the server takes
 vintrdp -4 -g 800x600 nt4server    # force RDP 4, 800x600
+vintrdp -G 1280x720-0+0 myserver   # a 1280x720 window in the top right corner
+vintrdp -S off myserver            # pixel for pixel, not scaled to the window
 vintrdp -h                         # every option
 vintrdp --detect myserver          # what it answers on: RDP, VNC or XDMCP
 ```
@@ -193,19 +195,28 @@ printers, ports and sound) under Terminal Services Configuration → Connections
   Pressed and let go on its own, Command is the Windows key: it opens the
   Start menu.
 
-### The session window on Windows
+### The session window
 
 - The remote desktop is scaled to fit the window, keeping its shape, with
-  black bars where the window's shape differs. Turn off **Scale to window** on
-  the window's menu (right-click the title bar) to see it pixel for pixel
-  instead: when the window is too small for it, as it is when the session is
-  as big as the screen, scroll bars let you reach the rest. A VNC server picks
-  its own screen size, so the size you ask for applies to RDP only.
-- **Full screen** covers the whole screen, taskbar included: start with `-f`,
-  press **Ctrl+Alt+Break**, or pick **Full screen** from the window's menu
-  (right-click the title bar). With `-f` the session is the size of the screen.
-  Move the pointer to the very top of the screen for a bar with **Minimise**,
-  **Leave full screen** and **Close**.
+  black bars where the window's shape differs. Untick **Scale to window** in
+  the connection's settings, or start with `-S off`, to see it pixel for pixel
+  instead. On Windows the window's menu (its icon, or right-click the title
+  bar) switches it too, and when the window is too small for the session,
+  scroll bars let you reach the rest; on macOS and Linux, which have none, a
+  window too small for the session shows all of it, smaller. A VNC server picks its own screen size,
+  so the size you ask for applies to RDP only.
+- The window starts the size of the session, made smaller in the same shape
+  when the screen can't hold it. `-G WxH` gives it a size of its own, and
+  `-G WxH+X+Y` a place too, as X programs' `-geometry` has it: `-X` and `-Y`
+  count from the screen's right and bottom edges. GTK can't place a window, so
+  there `-G` sets the size only.
+- **Full screen** (Windows) covers the whole screen, taskbar included: start
+  with `-f`, press **Ctrl+Alt+Break**, or pick **Full screen** from the
+  window's menu. With `-f` the session is the size of the screen, and leaving
+  full screen gives a window of the same shape. A smaller session is scaled up
+  to the screen, unless **Scale to window** is off. Move the pointer to the
+  very top of the screen for a bar with **Minimise**, **Leave full screen** and
+  **Close**.
 
 ### Licences
 

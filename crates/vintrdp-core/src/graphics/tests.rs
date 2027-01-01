@@ -380,6 +380,9 @@ fn pointers() {
     // With the local cursor, the server's shapes are ignored.
     s.core.params.local_cursor = true;
     s.call(|c, k| c.fastpath_update(FP_CACHED, &mut Reader::new(&[3, 0]), k)).unwrap();
+    // Hiding it too: -M means the local pointer, always.
+    s.call(|c, k| c.fastpath_update(FP_PTR_NULL, &mut Reader::new(&[]), k)).unwrap();
+    s.call(|c, k| c.pointer(POINTER_SYSTEM, &mut Reader::new(&[0, 0, 0, 0, 0, 0]), k)).unwrap();
     assert_eq!(s.fe.names().iter().filter(|&&n| n == "cursor").count(), 6);
 }
 
