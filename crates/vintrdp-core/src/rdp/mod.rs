@@ -91,6 +91,10 @@ pub(crate) fn run(shared: &Arc<Shared>, rx: Receiver<LoopMsg>) -> Outcome {
     let mut encryption_fallback = !config.encryption;
     let mut reconnecting = false;
     let mut retry_started: Option<Instant> = None;
+    // Retries left for a server that resets the connection at once, and
+    // whether the title says we're waiting on it.
+    let mut refusals_left = 3;
+    let mut waiting_shown = false;
     let mut conn_id = 0u32;
     // Width must be even, and servers take 200 to 8192 pixels each way.
     let width = (config.width - config.width % 2).clamp(200, 8192) as u16;
@@ -129,12 +133,15 @@ pub(crate) fn run(shared: &Arc<Shared>, rx: Receiver<LoopMsg>) -> Outcome {
         let end = match Conn::connect(shared, &mut graphics, &mut chans, &mut carry, conn_id, settings) {
             Err(end) => end,
             Ok(mut conn) => {
+                if std::mem::take(&mut waiting_shown) {
+                    shared.frontend.notify(Event::Title(config.session_title(rdp_version < 5)));
+                }
                 if config.encrypt_login_only {
                     conn.stop_encrypting();
                 }
                 let end = match conn.start_reader() {
                     Ok(()) => session_loop(&mut conn, shared, &rx),
-                    Err(e) => End::Failed { message: e.to_string(), licence_refused: false, server_rdp4: false },
+                    Err(e) => End::Failed { message: e.to_string(), licence_refused: false, server_rdp4: false, reset: false },
                 };
                 conn.disconnect();
                 end
@@ -147,9 +154,23 @@ pub(crate) fn run(shared: &Arc<Shared>, rx: Receiver<LoopMsg>) -> Outcome {
                 carry.redirect = Some(r);
                 continue;
             }
-            End::Failed { message, licence_refused, server_rdp4 } => {
+            End::Failed { message, licence_refused, server_rdp4, reset } => {
                 if shared.quit_requested() {
                     break closed_by_user("Connection cancelled");
+                }
+                // Windows XP refuses an address for about 30 seconds after a
+                // couple of connections that never got as far as a session
+                // (detection's probes, say). Wait that out rather than fail.
+                if reset && refusals_left > 0 {
+                    refusals_left -= 1;
+                    shared.frontend.notify(Event::Message("The server refused the connection for now; trying again in 15 seconds".into()));
+                    // As VNC shows its progress: "text… title".
+                    shared.frontend.notify(Event::Title(format!("Server busy, trying again in 15 seconds\u{2026} {}", config.window_title())));
+                    waiting_shown = true;
+                    if pause(shared, &rx, Duration::from_secs(15)) {
+                        break closed_by_user("Connection cancelled");
+                    }
+                    continue;
                 }
                 // Two servers refuse RDP 5 but accept RDP 4: NT 4.0 TSE answers an
                 // RDP 5 request as "RDP 4" then rejects the channels we asked for,
@@ -193,6 +214,7 @@ pub(crate) fn run(shared: &Arc<Shared>, rx: Receiver<LoopMsg>) -> Outcome {
                 continue;
             }
             End::Closed { mut deactivated, mut ext_disc_reason, network } => {
+                refusals_left = 3;
                 fallback = false;
                 encryption_fallback = false;
                 retry_started = None;

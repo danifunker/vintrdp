@@ -116,7 +116,9 @@ pub struct Settings {
 #[derive(Debug)]
 pub enum End {
     /// The connection sequence failed: never activated.
-    Failed { message: String, licence_refused: bool, server_rdp4: bool },
+    /// `reset`: the server reset the connection before answering it, as
+    /// Windows XP does for a while after several quick connections.
+    Failed { message: String, licence_refused: bool, server_rdp4: bool, reset: bool },
     UserQuit,
     /// The connection closed after the session ran; `network` when it was
     /// an error rather than an orderly close.
@@ -193,7 +195,12 @@ impl<'a> Conn<'a> {
         id: u32,
         settings: Settings,
     ) -> std::result::Result<Conn<'a>, End> {
-        let failed = |e: Error, server_rdp4: bool| End::Failed { message: e.to_string(), licence_refused: false, server_rdp4 };
+        let failed = |e: Error, server_rdp4: bool| End::Failed { message: e.to_string(), licence_refused: false, server_rdp4, reset: false };
+        // Reset before the server said a word: refused for now, not for good.
+        let refused = |e: std::io::Error| {
+            let reset = e.kind() == std::io::ErrorKind::ConnectionReset;
+            End::Failed { message: Error::from(e).to_string(), licence_refused: false, server_rdp4: false, reset }
+        };
         let config = &shared.config;
         let rdp5 = settings.rdp_version >= 5;
         let hostname = config.client_hostname();
@@ -212,8 +219,8 @@ impl<'a> Conn<'a> {
             let mut t = Transport::connect(&settings.server, config.port).map_err(|e| {
                 failed(Error::protocol(format!("could not connect to {}: {e}", settings.server)), false)
             })?;
-            t.send(&x224::connection_request(&settings.username, requested)).map_err(|e| failed(e.into(), false))?;
-            let frame = t.read_frame().map_err(|e| failed(e.into(), false))?;
+            t.send(&x224::connection_request(&settings.username, requested)).map_err(refused)?;
+            let frame = t.read_frame().map_err(refused)?;
             match x224::parse_confirm(&frame).map_err(|e| failed(e, false))? {
                 x224::Confirm::Legacy => break (t, x224::PROTOCOL_RDP),
                 x224::Confirm::Failed(code) => {
@@ -638,6 +645,7 @@ impl<'a> Conn<'a> {
                     message: "the server refused a licence".into(),
                     licence_refused: true,
                     server_rdp4: false,
+                    reset: false,
                 }));
             }
             if flags & sec::SEC_HEARTBEAT != 0 {
@@ -969,6 +977,7 @@ impl<'a> Conn<'a> {
                 message: "the server closed the connection".into(),
                 licence_refused: self.licence_refused,
                 server_rdp4: self.rdp_version < self.settings.rdp_version,
+                reset: false,
             };
         }
         End::Closed { deactivated: self.deactivated, ext_disc_reason: self.ext_disc_reason, network }

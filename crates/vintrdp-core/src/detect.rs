@@ -159,19 +159,29 @@ pub fn detect(address: &str) -> Result<Vec<Found>, String> {
         .collect())
 }
 
-/// RDP addresses just probed, and when: an old server (NT 4.0) needs a moment
-/// to tidy up after the probe's connection before it takes the real one.
+/// Addresses found to be RDP, and when. Each probe is a connection that never
+/// becomes a session, and Windows XP refuses an address for about 30 seconds
+/// once it has seen a couple of those (TermService event 1006, "large number
+/// of incomplete connections"). So an address is probed at most once a
+/// [`REMEMBER`]: until then the answer is remembered. Only RDP answers are:
+/// a server that was off is asked again as soon as it's turned on.
 static PROBED: std::sync::Mutex<Vec<(SocketAddr, Instant)>> = std::sync::Mutex::new(Vec::new());
+const REMEMBER: Duration = Duration::from_secs(60);
+/// An old server (NT 4.0) needs a moment to tidy up after the probe's
+/// connection before it takes the real one.
 const SETTLE: Duration = Duration::from_millis(1500);
+
+/// When `at` was found to be RDP, if that's recent enough to go by.
+fn probed_at(at: SocketAddr) -> Option<Instant> {
+    let mut probed = PROBED.lock().unwrap_or_else(|e| e.into_inner());
+    probed.retain(|(_, t)| t.elapsed() < REMEMBER);
+    probed.iter().find(|(a, _)| *a == at).map(|&(_, t)| t)
+}
 
 /// Before connecting to `at` over RDP: wait out the rest of the settle time if
 /// detection probed it a moment ago.
 pub fn settle_before_connecting(at: SocketAddr) {
-    let wait = {
-        let mut probed = PROBED.lock().unwrap_or_else(|e| e.into_inner());
-        probed.retain(|(_, t)| t.elapsed() < SETTLE);
-        probed.iter().find(|(a, _)| *a == at).map(|(_, t)| SETTLE.saturating_sub(t.elapsed()))
-    };
+    let wait = probed_at(at).map(|t| SETTLE.saturating_sub(t.elapsed())).filter(|w| !w.is_zero());
     if let Some(w) = wait {
         std::thread::sleep(w);
     }
@@ -196,31 +206,35 @@ fn open(at: SocketAddr, deadline: Instant) -> Option<TcpStream> {
 /// NT 4.0 doesn't answer the other kind at all). A server that insists on NLA
 /// hangs up on that straight away; only then is it asked again, with RDP's
 /// negotiation. One connection at a time, never left hanging: old servers have
-/// few connection slots.
+/// few connection slots. A reset is Windows XP refusing us for now (see
+/// [`PROBED`]): RDP, and busy, so not asked again.
 fn is_rdp(at: SocketAddr, deadline: Instant) -> bool {
+    if probed_at(at).is_some() {
+        return true;
+    }
     const PLAIN: [u8; 11] = [3, 0, 0, 11, 6, 0xe0, 0, 0, 0, 0, 0];
     const NEGOTIATE: [u8; 19] = [3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0];
     enum Reply {
         Tpkt,
+        Reset,
         HungUp,
         Nothing,
     }
     fn ask(at: SocketAddr, deadline: Instant, request: &[u8]) -> Reply {
         let Some(mut tcp) = open(at, deadline) else { return Reply::Nothing };
         let mut reply = [0u8; 4];
-        if tcp.write_all(request).is_err() {
-            return Reply::HungUp;
-        }
-        match tcp.read_exact(&mut reply) {
+        let answer = tcp.write_all(request).and_then(|()| tcp.read_exact(&mut reply));
+        match answer {
             Ok(()) if reply[0] == 3 && reply[1] == 0 => Reply::Tpkt,
             Ok(()) => Reply::Nothing,
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Reply::Nothing,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => Reply::Reset,
             Err(_) => Reply::HungUp,
         }
     }
     let rdp = match ask(at, deadline, &PLAIN) {
-        Reply::Tpkt => true,
-        Reply::HungUp => matches!(ask(at, deadline, &NEGOTIATE), Reply::Tpkt),
+        Reply::Tpkt | Reply::Reset => true,
+        Reply::HungUp => matches!(ask(at, deadline, &NEGOTIATE), Reply::Tpkt | Reply::Reset),
         Reply::Nothing => false,
     };
     if rdp {
@@ -269,6 +283,8 @@ fn xdmcp_willing(at: SocketAddr, deadline: Instant) -> Option<String> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn schemes() {
@@ -335,6 +351,57 @@ mod tests {
         assert_eq!(dm.iter().map(|f| f.protocol).collect::<Vec<_>>(), [Protocol::X11]);
         assert_eq!(dm[0].address, format!("xdmcp://127.0.0.1:{dm_port}"));
         assert!(dm[0].label.contains("aix43"));
+    }
+
+    /// A fake server that counts the RDP probes it's sent; `answer`: as
+    /// RDP, else as Windows XP refusing us, which resets the connection
+    /// (closing with the request unread sends a reset).
+    fn counting_server(answer: bool) -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    if answer {
+                        // Only RDP requests: detection's VNC probe comes to this port too.
+                        let mut cr = [0u8; 11];
+                        if s.read_exact(&mut cr).is_ok() {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                            let _ = s.write_all(&[3, 0, 0, 11, 6, 0xd0, 0, 0, 0, 0, 0]);
+                        }
+                    } else {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                });
+            }
+        });
+        (at, count)
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(3)
+    }
+
+    #[test]
+    fn rdp_is_asked_once_a_minute() {
+        let (at, count) = counting_server(true);
+        assert!(is_rdp(at, soon()));
+        assert!(is_rdp(at, soon()));
+        assert!(detect(&at.to_string()).unwrap().iter().any(|f| f.protocol == Protocol::Rdp));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_reset_is_rdp_refusing_for_now() {
+        let (at, count) = counting_server(false);
+        assert!(is_rdp(at, soon()));
+        // Not asked again, whether in the same detection or the next.
+        assert!(is_rdp(at, soon()));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     #[test]

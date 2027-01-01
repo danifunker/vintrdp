@@ -175,10 +175,19 @@ fn session_gone(id: u64, code: i32) {
 
 /// The manager's subtitle lists the sessions still connecting.
 fn update_manager_status() {
+    // A session window stays hidden until it connects, so what it's waiting
+    // on ("Server busy, trying again…", "Authenticating…": the part of its
+    // title before "… ") shows here.
     let connecting: Vec<String> = session_views()
         .iter()
         .filter(|v| !v.ivars().connected.get() && !v.ivars().closed.get())
-        .map(|v| v.ivars().title.borrow().clone())
+        .map(|v| {
+            let name = v.ivars().title.borrow().clone();
+            match v.ivars().window_title.borrow().split_once("\u{2026} ") {
+                Some((status, _)) => format!("{name} ({status})"),
+                None => name,
+            }
+        })
         .collect();
     let text = if connecting.is_empty() { String::new() } else { format!("Connecting to {}\u{2026}", connecting.join(", ")) };
     with_manager(|m| m.window().setSubtitle(&NSString::from_str(&text)));
@@ -258,6 +267,9 @@ fn handle_event(id: u64, event: Event) {
         Event::Title(t) => {
             view.ivars().window_title.replace(t);
             view.show_title(&window);
+            if !view.ivars().connected.get() {
+                update_manager_status();
+            }
         }
         Event::PointerMode { relative } => {
             view.ivars().relative.set(relative);
