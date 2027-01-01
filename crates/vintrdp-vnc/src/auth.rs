@@ -68,8 +68,10 @@ fn type_name(t: u8) -> String {
 fn preference(settings: &Settings, host: &dyn Host) -> Vec<u8> {
     let tls = host.has_tls();
     let mut order = Vec::new();
+    // Tight before None and VNC: the same logons inside it, and only a client
+    // that logs in by it is offered TightVNC's clipboard in UTF-8.
     if settings.password.is_empty() {
-        order.extend([NONE, TIGHT, VNC]);
+        order.extend([TIGHT, NONE, VNC]);
         if tls {
             order.push(VENCRYPT);
         }
@@ -79,7 +81,7 @@ fn preference(settings: &Settings, host: &dyn Host) -> Vec<u8> {
         if tls {
             order.push(VENCRYPT);
         }
-        order.extend([RA2NE_256, RA2NE, ARD, VNC, TIGHT, NONE]);
+        order.extend([RA2NE_256, RA2NE, ARD, TIGHT, VNC, NONE]);
     }
     order
 }
