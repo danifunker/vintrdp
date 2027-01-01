@@ -11,6 +11,7 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod progress;
 mod theme;
 
 use std::cell::{Cell, RefCell};
@@ -78,6 +79,12 @@ unsafe fn message_loop() {
         let dialog = MGR_WINDOW.load(Ordering::Relaxed);
         if dialog != 0 && IsDialogMessageW(HWND(dialog as *mut c_void), &msg).as_bool() {
             continue;
+        }
+        // Enter and Escape press the progress window's Cancel.
+        if let Some(p) = progress::window() {
+            if IsDialogMessageW(p, &msg).as_bool() {
+                continue;
+            }
         }
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
@@ -302,6 +309,7 @@ unsafe fn register_classes() {
     // No hCursor would be nicer, but WM_SETCURSOR below always decides.
     class(w!("VintrdpSession"), Some(session_proc), WNDCLASS_STYLES(0), HBRUSH::default());
     class(w!("VintrdpBar"), Some(bar_proc), WNDCLASS_STYLES(0), face);
+    progress::register_class();
 }
 
 // ---------------------------------------------------------------------------
@@ -334,6 +342,8 @@ struct SessionUi {
     restore: Option<RECT>,
     /// The bar that drops down from the top of the screen in full screen.
     bar: Option<HWND>,
+    /// Until the first screen: "Connecting to name…", over the progress window.
+    connecting: Option<String>,
 }
 
 thread_local! {
@@ -410,6 +420,9 @@ fn handle_event(event: Event) {
     unsafe {
         match event {
             Event::Resized { width, height } => {
+                if with_session(|ui| ui.connecting.take()).flatten().is_some() {
+                    progress::hide();
+                }
                 size_session_window(hwnd, width as i32, height as i32);
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -438,7 +451,17 @@ fn handle_event(event: Event) {
                     }
                 }
             }
-            Event::Title(t) => set_text(hwnd, &t),
+            Event::Title(t) => {
+                set_text(hwnd, &t);
+                // What it's waiting on ("Server busy, trying again…"): the
+                // part of the title before "… ".
+                if let Some(connecting) = with_session(|ui| ui.connecting.clone()).flatten() {
+                    let status = t.split_once("\u{2026} ").map(|(s, _)| format!("{s}\u{2026}")).unwrap_or_default();
+                    progress::show(hwnd, &connecting, &status, move || {
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    });
+                }
+            }
             Event::Message(m) => eprintln!("vintrdp: {m}"),
             Event::Bell => {
                 let _ = MessageBeep(MB_OK);
@@ -449,6 +472,7 @@ fn handle_event(event: Event) {
             Event::PointerMode { .. } => {}
             Event::WarpPointer { x, y } => warp_pointer(hwnd, x, y),
             Event::Ended(outcome) => {
+                progress::hide();
                 if !outcome.user_quit && outcome.code != 0 {
                     alert("The remote session ended", &outcome.message);
                 }
@@ -578,6 +602,7 @@ unsafe fn start_session(mut config: Config, saved_id: Option<String>) {
             scroll: (0, 0),
             restore: None,
             bar: None,
+            connecting: None,
         });
     });
     let menu = GetSystemMenu(hwnd, false);
@@ -596,6 +621,14 @@ unsafe fn start_session(mut config: Config, saved_id: Option<String>) {
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
     let _ = SetFocus(Some(hwnd));
+    // Until the first screen, the progress window says what's happening;
+    // its Cancel closes the window, which ends the session.
+    let name = config.window_title();
+    let connecting = format!("Connecting to {}\u{2026}", name.strip_suffix(" - vintrdp").unwrap_or(&name));
+    with_session(|ui| ui.connecting = Some(connecting.clone()));
+    progress::show(hwnd, &connecting, "", move || {
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    });
 
     let screen = (GetSystemMetrics(SM_CXSCREEN) as u32, GetSystemMetrics(SM_CYSCREEN) as u32);
     match Session::start(config, Arc::new(WinFrontend { screen })) {
@@ -2296,21 +2329,67 @@ fn save() -> Option<(Config, String)> {
     Some((config, saved.id))
 }
 
-/// Find out what the address speaks (see [`launch::Form::detect`]), asking
-/// when there's more than one, and put the answer in the form. False to stop.
-fn detect_into_form(always: bool) -> bool {
-    let mut form = read_form();
+/// Detection under way for the manager: its number, so a cancelled one's
+/// answer is dropped, and what to do once it's in the form (true to go on).
+struct Detecting {
+    number: u64,
+    always: bool,
+    then: Box<dyn FnOnce(bool)>,
+}
+
+thread_local! {
+    static DETECTING: RefCell<Option<Detecting>> = const { RefCell::new(None) };
+}
+
+/// Find out what the address speaks (see [`launch::Form::detect_address`]), on
+/// another thread under the progress window, put the answer in the form,
+/// then `then`, told whether to go on. `always`: the Detect button.
+fn detect_then(always: bool, then: impl FnOnce(bool) + 'static) {
+    static NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let form = read_form();
     if always && form.computer.trim().is_empty() {
         alert("Detect", "Enter a computer name or address first.");
-        return false;
+        return;
     }
+    let Some(address) = form.detect_address(always) else { return then(true) };
+    let Some(owner) = with_mgr(|m| m.hwnd) else { return };
+    if DETECTING.with(|d| d.borrow().is_some()) {
+        return;
+    }
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    DETECTING.with(|d| *d.borrow_mut() = Some(Detecting { number, always, then: Box::new(then) }));
+    // SAFETY: on the UI thread, over the manager's own window.
+    unsafe {
+        progress::show(owner, &format!("Detecting {}\u{2026}", form.computer.trim()), "Asking it about RDP, VNC and XDMCP", || {
+            DETECTING.with(|d| d.borrow_mut().take());
+        });
+    }
+    std::thread::spawn(move || {
+        let found = vintrdp_core::detect::detect(&address);
+        run_on_ui(move || detect_done(number, address, found));
+    });
+}
+
+/// Detection's answer, back on the UI thread.
+fn detect_done(number: u64, address: String, found: Result<Vec<vintrdp_core::detect::Found>, String>) {
+    let Some(d) = DETECTING.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.as_ref().is_some_and(|d| d.number == number) { d.take() } else { None }
+    }) else {
+        return; // cancelled
+    };
+    // SAFETY: on the UI thread.
+    unsafe { progress::hide() };
+    let go_on = apply_detected(d.always, &address, found);
+    (d.then)(go_on);
+}
+
+/// Put detection's answer in the form, asking when there's more than one.
+/// False to stop.
+fn apply_detected(always: bool, address: &str, found: Result<Vec<vintrdp_core::detect::Found>, String>) -> bool {
+    let mut form = read_form();
     let computer = form.computer.clone();
-    // SAFETY: on the UI thread; the probes take up to two seconds.
-    let wait = unsafe { SetCursor(LoadCursorW(None, IDC_WAIT).ok()) };
-    let detected = form.detect(always);
-    // SAFETY: as above.
-    unsafe { SetCursor(Some(wait)) };
-    match detected {
+    match form.detected(always, address, found) {
         launch::Detected::NotNeeded => return true,
         launch::Detected::Nothing(why) => {
             alert("Nothing answered", &why);
@@ -2328,9 +2407,15 @@ fn detect_into_form(always: bool) -> bool {
 }
 
 fn connect() {
-    if !detect_into_form(false) {
-        return;
-    }
+    detect_then(false, |go_on| {
+        if go_on {
+            connect_now();
+        }
+    });
+}
+
+/// Connect with what the form says (after detection, see `connect`).
+fn connect_now() {
     let Some((config, id)) = save() else { return };
     let hwnd = with_mgr(|m| {
         m.connecting = true;
@@ -2446,11 +2531,11 @@ unsafe extern "system" fn manager_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let (id, code) = ((wparam.0 & 0xffff) as u16, ((wparam.0 >> 16) & 0xffff) as u32);
             match (id, code) {
                 (ID_CONNECT, _) => connect(),
-                (ID_DETECT, _) => {
-                    if detect_into_form(true) {
+                (ID_DETECT, _) => detect_then(true, |go_on| {
+                    if go_on {
                         save();
                     }
-                }
+                }),
                 (ID_SAVE, _) => {
                     save();
                 }

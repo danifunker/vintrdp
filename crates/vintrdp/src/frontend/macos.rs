@@ -2106,7 +2106,7 @@ impl Manager {
         Some((config, saved.id))
     }
 
-    /// Find out what the address speaks (see [`launch::Form::detect`]), on
+    /// Find out what the address speaks (see [`launch::Form::detect_address`]), on
     /// another thread under the progress sheet, put the answer in the form,
     /// then `then`, told whether to go on. `always`: the Detect button.
     fn detect_then(&self, always: bool, then: impl FnOnce(&Manager, bool) + 'static) {

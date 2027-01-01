@@ -367,7 +367,7 @@ fn has_query_key(query: &str, key: &str) -> bool {
     query.split('&').any(|kv| kv.split('=').next() == Some(key))
 }
 
-/// What detection made of a form's address (see [`Form::detect`]).
+/// What detection made of a form's address (see [`Form::detected`]).
 pub enum Detected {
     /// The address already says what to speak, or the form isn't on Automatic.
     NotNeeded,
@@ -392,17 +392,10 @@ impl Form {
         self.server == ServerKind::Auto && !self.computer.trim().is_empty() && !vintrdp_core::detect::has_scheme(&self.computer)
     }
 
-    /// Ask the host what it speaks. `always`: the Detect button, which asks
-    /// whatever the form says; otherwise only when [`Form::wants_detection`].
-    #[cfg_attr(target_os = "macos", allow(dead_code))] // macOS asks on another thread
-    pub fn detect(&mut self, always: bool) -> Detected {
-        let Some(address) = self.detect_address(always) else { return Detected::NotNeeded };
-        let found = vintrdp_core::detect::detect(&address);
-        self.detected(always, &address, found)
-    }
-
-    /// What [`Form::detect`] would ask, or None when it needn't: for a front
-    /// end that asks on another thread and then calls [`Form::detected`].
+    /// The address to ask what it speaks, or None when it needn't be asked.
+    /// `always`: the Detect button, which asks whatever the form says;
+    /// otherwise only when [`Form::wants_detection`]. The front ends ask on
+    /// another thread, then call [`Form::detected`].
     pub fn detect_address(&self, always: bool) -> Option<String> {
         (always || self.wants_detection()).then(|| vintrdp_core::detect::bare_address(&self.computer))
     }

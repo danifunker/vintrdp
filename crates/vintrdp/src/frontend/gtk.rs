@@ -100,10 +100,93 @@ struct Ui {
     /// The pointer is over the session.
     inside: Cell<bool>,
     last_thumbnail: Cell<Option<Instant>>,
+    /// Until the first screen: "Connecting to name…", over the progress window.
+    connecting: RefCell<Option<String>>,
 }
 
 thread_local! {
     static UI: OnceCell<Rc<Ui>> = const { OnceCell::new() };
+}
+
+// ---------------------------------------------------------------------------
+// Progress window
+
+/// Over the manager while it detects, and over the session window while a
+/// connection is on its way: modal, so the window under it is out of reach;
+/// it says what's happening, and Cancel stops it. macOS and Windows show the
+/// same.
+struct Progress {
+    window: gtk::Window,
+    owner: gtk::Window,
+    title: gtk::Label,
+    detail: gtk::Label,
+    on_cancel: Rc<RefCell<Option<Box<dyn FnOnce()>>>>,
+}
+
+thread_local! {
+    static PROGRESS: RefCell<Option<Progress>> = const { RefCell::new(None) };
+}
+
+/// Show the window over `owner`, or change what it says. `on_cancel` runs
+/// when Cancel is pressed; the window is gone by then.
+fn show_progress(owner: &gtk::Window, title: &str, detail: &str, on_cancel: impl FnOnce() + 'static) {
+    let updated = PROGRESS.with(|p| {
+        p.borrow().as_ref().filter(|p| &p.owner == owner).map(|p| {
+            p.title.set_text(title);
+            p.detail.set_text(detail);
+            *p.on_cancel.borrow_mut() = Some(Box::new(on_cancel) as Box<dyn FnOnce()>);
+        })
+    });
+    if updated.is_some() {
+        return;
+    }
+    hide_progress();
+    let label = |text: &str| gtk::Label::builder().label(text).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::Middle).build();
+    let title_label = label(title);
+    title_label.add_css_class("heading");
+    let detail_label = label(detail);
+    let spinner = gtk::Spinner::builder().spinning(true).width_request(32).height_request(32).valign(gtk::Align::Center).build();
+    let lines = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).hexpand(true).build();
+    lines.append(&title_label);
+    lines.append(&detail_label);
+    let top = gtk::Box::builder().spacing(14).build();
+    top.append(&spinner);
+    top.append(&lines);
+    let cancel = gtk::Button::builder().label("Cancel").halign(gtk::Align::End).build();
+    let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(16).margin_top(18).margin_bottom(14).margin_start(18).margin_end(18).build();
+    body.append(&top);
+    body.append(&cancel);
+    let window = gtk::Window::builder().title("vintrdp").transient_for(owner).modal(true).resizable(false).deletable(false).default_width(380).child(&body).build();
+    window.set_default_widget(Some(&cancel));
+    let on_cancel: Rc<RefCell<Option<Box<dyn FnOnce()>>>> = Rc::new(RefCell::new(Some(Box::new(on_cancel))));
+    let pressed = on_cancel.clone();
+    cancel.connect_clicked(move |_| {
+        hide_progress();
+        if let Some(f) = pressed.borrow_mut().take() {
+            f();
+        }
+    });
+    // Escape presses Cancel; the window has no close button.
+    let keys = gtk::EventControllerKey::new();
+    let escape = cancel.clone();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape {
+            escape.emit_clicked();
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    window.add_controller(keys);
+    window.connect_close_request(|_| glib::Propagation::Stop);
+    window.present();
+    cancel.grab_focus();
+    PROGRESS.with(|p| *p.borrow_mut() = Some(Progress { window, owner: owner.clone(), title: title_label, detail: detail_label, on_cancel }));
+}
+
+fn hide_progress() {
+    if let Some(p) = PROGRESS.with(|p| p.borrow_mut().take()) {
+        p.window.destroy();
+    }
 }
 
 fn with_ui(f: impl FnOnce(&Rc<Ui>)) {
@@ -201,6 +284,9 @@ impl Frontend for GtkFrontend {
 fn handle_event(event: Event) {
     with_ui(|ui| match event {
         Event::Resized { width, height } => {
+            if ui.connecting.borrow_mut().take().is_some() {
+                hide_progress();
+            }
             ui.area.set_content_width(width as i32);
             ui.area.set_content_height(height as i32);
             ui.window.set_default_size(width as i32, height as i32);
@@ -221,7 +307,16 @@ fn handle_event(event: Event) {
                 ui.area.set_cursor(make_cursor(&session.cursor()).as_ref());
             }
         }
-        Event::Title(t) => ui.window.set_title(Some(&t)),
+        Event::Title(t) => {
+            ui.window.set_title(Some(&t));
+            // What it's waiting on ("Server busy, trying again…"): the part
+            // of the title before "… ".
+            if let Some(connecting) = ui.connecting.borrow().clone() {
+                let status = t.split_once("\u{2026} ").map(|(s, _)| format!("{s}\u{2026}")).unwrap_or_default();
+                let w = ui.window.clone();
+                show_progress(&ui.window, &connecting, &status, move || w.close());
+            }
+        }
         Event::Message(m) => eprintln!("vintrdp: {m}"),
         Event::Bell => {
             if let Some(display) = gdk::Display::default() {
@@ -234,6 +329,7 @@ fn handle_event(event: Event) {
         Event::PointerMode { .. } => {}
         Event::WarpPointer { x, y } => warp_pointer(ui, x, y),
         Event::Ended(outcome) => {
+            hide_progress();
             if !outcome.user_quit && outcome.code != 0 {
                 let dialog = gtk::AlertDialog::builder().modal(true).message("The remote session ended").detail(&outcome.message).build();
                 let code = outcome.code;
@@ -612,6 +708,7 @@ fn start_session(config: Config, saved_id: Option<String>) {
         pointer: Cell::new((0, 0)),
         inside: Cell::new(false),
         last_thumbnail: Cell::new(None),
+        connecting: RefCell::new(None),
     });
     UI.with(|slot| {
         let _ = slot.set(ui.clone());
@@ -621,6 +718,13 @@ fn start_session(config: Config, saved_id: Option<String>) {
     attach_input(&ui);
     window.present();
     area.grab_focus();
+    // Until the first screen, the progress window says what's happening;
+    // its Cancel closes the window, which ends the session.
+    let name = config.window_title();
+    let connecting = format!("Connecting to {}\u{2026}", name.strip_suffix(" - vintrdp").unwrap_or(&name));
+    *ui.connecting.borrow_mut() = Some(connecting.clone());
+    let w = window.clone();
+    show_progress(&window, &connecting, "", move || w.close());
 
     let screen = gdk::Display::default()
         .and_then(|d| d.monitors().item(0))
@@ -966,16 +1070,46 @@ impl Manager {
         });
     }
 
-    /// Find out what the address speaks (see [`launch::Form::detect`]), asking
-    /// when there's more than one, put the answer in the form, then `then`.
+    /// Find out what the address speaks (see [`launch::Form::detect_address`]), on
+    /// another thread under the progress window, asking when there's more
+    /// than one, put the answer in the form, then `then`.
     fn detect_then(self: &Rc<Self>, always: bool, then: impl FnOnce(&Rc<Self>) + 'static) {
-        let mut form = self.fields.read();
+        thread_local! {
+            /// The detection under way (0 for none): a cancelled one's answer is dropped.
+            static DETECTING: Cell<u64> = const { Cell::new(0) };
+            static NEXT: Cell<u64> = const { Cell::new(1) };
+        }
+        let form = self.fields.read();
         if always && form.computer.trim().is_empty() {
             alert(Some(&self.window), "Detect", "Enter a computer name or address first.");
             return;
         }
+        let Some(address) = form.detect_address(always) else { return then(self) };
+        if DETECTING.get() != 0 {
+            return;
+        }
+        let number = NEXT.replace(NEXT.get() + 1);
+        DETECTING.set(number);
+        show_progress(&self.window, &format!("Detecting {}\u{2026}", form.computer.trim()), "Asking it about RDP, VNC and XDMCP", || DETECTING.set(0));
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let asked = address.clone();
+            let found = gio::spawn_blocking(move || vintrdp_core::detect::detect(&asked)).await.unwrap_or_else(|_| Err("detection failed".into()));
+            if DETECTING.get() != number {
+                return; // cancelled
+            }
+            DETECTING.set(0);
+            hide_progress();
+            this.apply_detected(always, &address, found, then);
+        });
+    }
+
+    /// Put detection's answer in the form, asking when there's more than
+    /// one, then `then`.
+    fn apply_detected(self: &Rc<Self>, always: bool, address: &str, found: Result<Vec<vintrdp_core::detect::Found>, String>, then: impl FnOnce(&Rc<Self>) + 'static) {
+        let mut form = self.fields.read();
         let computer = form.computer.clone();
-        match form.detect(always) {
+        match form.detected(always, address, found) {
             launch::Detected::NotNeeded => then(self),
             launch::Detected::Nothing(why) => alert(Some(&self.window), "Nothing answered", &why),
             launch::Detected::One => {
