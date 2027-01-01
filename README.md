@@ -61,6 +61,8 @@ Every change to `main`, apart from documentation, is built and published as the
 latest release. `N` is the run number of the Release workflow. A hand-picked
 version is published by pushing a tag `vX.Y.Z`.
 
+[CHANGELOG.md](CHANGELOG.md) says what's new in each release.
+
 A release's version is the same everywhere: the About box, `vintrdp --version`,
 the file names, the installer, the macOS app and the Linux packages. On Windows
 it is also the file version in the program's Properties (`X.Y.N.0`). A build
@@ -89,6 +91,14 @@ manager.
   `vnc://host::5901`, `xdmcp://host:177`), and the kind of server, so the
   next connect goes straight there. An address you give with a scheme is used
   as it is.
+- While it detects, and while a connection is on its way, a small window over
+  the manager (over the session window on Windows and Linux) says what's
+  happening, and its **Cancel** stops it; the rest waits until it's done.
+- Windows XP refuses an address for about 30 seconds after a couple of
+  connections that never logged on, and detecting is one. So vintrdp asks a
+  host about RDP at most once a minute, and a connection the server refuses
+  like that is tried again every 30 seconds, up to three times ("Server busy,
+  trying again in 30 seconds"), rather than failing.
 - Passwords are kept in the system's password store: the Keychain on macOS,
   Credential Manager on Windows, and the Secret Service (GNOME Keyring,
   KWallet) on Linux. Untick **Save password** to be asked each time.
@@ -570,14 +580,14 @@ These environment variables make vintrdp log what it's doing:
 - NT 4.0 can't receive characters outside Western European languages (Greek,
   Cyrillic, Chinese and so on); it has no way to accept them.
 - On Windows, message boxes and the About box stay light in dark mode.
-- On Windows, Ctrl+Esc opens your own Start menu, not the server's, also in
-  full screen.
 - VNC has no sound, file transfer or shared folder. Its clipboard carries text
   in any script only with TightVNC 2.8.53 or later; other servers get Latin-1
   (an accented letter yes, a Greek one no). The Extended Clipboard of TigerVNC
   and UltraVNC isn't supported yet.
-- Full screen is only on Windows so far, and only from the command line or in a
-  session: the connection form has no option for it yet.
+- Starting in full screen (`-f`) is Windows only, and the connection form has
+  no option for it yet. In a session, every front end has it: the status
+  bar's **Full screen**, Ctrl+Alt+Break on Windows, **Session ▸ Enter Full
+  Screen** (⌃⌘F) on macOS.
 
 ## Licence
 
