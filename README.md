@@ -194,9 +194,23 @@ printers, ports and sound) under Terminal Services Configuration → Connections
 - On a Mac, Command acts as Ctrl, so ⌘C and ⌘V copy and paste on the server.
   Pressed and let go on its own, Command is the Windows key: it opens the
   Start menu.
+- **Key combinations** your own computer keeps for itself (Alt+Tab, the
+  Windows key and its combinations, Alt+Esc, Ctrl+Esc; on a Mac ⌘Tab, ⌘Space
+  and Ctrl+arrows) go to the server in full screen. **Send key combinations
+  to remote** sends them in a window too: tick it in the status bar or the
+  window's menu (on a Mac, **Session**), or press **Ctrl+Alt+Home** (⌃⌥Home).
+  While it's on, the window's title says so. On a Mac, vintrdp needs to be
+  allowed under Privacy & Security ▸ Accessibility for this, and macOS asks
+  the first time; on Linux the desktop may ask too.
+- **Ctrl+Alt+Del** can't be caught by any program, so **Ctrl+Alt+End**
+  (⌃⌥End) sends it, as in Microsoft's client, and so do the status bar's and
+  the menu's **Send Ctrl+Alt+Del**.
 
 ### The session window
 
+- In a window, a status bar under the session has **Send Ctrl+Alt+Del**,
+  **Send key combinations to remote**, **Scale to window** and **Full
+  screen**. It goes away in full screen.
 - The remote desktop is scaled to fit the window, keeping its shape, with
   black bars where the window's shape differs. Untick **Scale to window** in
   the connection's settings, or start with `-S off`, to see it pixel for pixel

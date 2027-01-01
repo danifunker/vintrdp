@@ -103,7 +103,16 @@ struct Ui {
     /// Until the first screen: "Connecting to name…", over the progress window.
     connecting: RefCell<Option<String>>,
     /// Scale the session to the window (`-S`, "Scale to window"); else 1:1.
-    scale: bool,
+    scale: Cell<bool>,
+    /// "Send key combinations to remote": the desktop's shortcuts (Alt+Tab,
+    /// Super...) go to the server in a window too; in full screen they always do.
+    combos: Cell<bool>,
+    /// The title the session gave the window (see `show_title`).
+    title: RefCell<String>,
+    /// The status bar under the session, and its two checkboxes.
+    bar: OnceCell<gtk::Box>,
+    combos_box: OnceCell<gtk::CheckButton>,
+    scale_box: OnceCell<gtk::CheckButton>,
     /// `-G` gave the window its own size: the session's doesn't change it.
     /// GTK 4 has no way to place a window, so its place is the system's.
     sized: bool,
@@ -193,6 +202,80 @@ fn hide_progress() {
     if let Some(p) = PROGRESS.with(|p| p.borrow_mut().take()) {
         p.window.destroy();
     }
+}
+
+// ---------------------------------------------------------------------------
+// The status bar and key combinations
+
+/// The status bar's height, for sizing the window.
+const STATUS_H: i32 = 34;
+
+/// Send Ctrl+Alt+Del, Send key combinations to remote, Scale to window and
+/// Full screen, under the session in a window. macOS and Windows have the same.
+fn status_bar(ui: &Rc<Ui>) -> gtk::Box {
+    let bar = gtk::Box::builder().spacing(12).margin_start(8).margin_end(8).margin_top(4).margin_bottom(4).build();
+    let cad = gtk::Button::builder().label(crate::frontend::SEND_CAD_LABEL).focus_on_click(false).build();
+    let combos = gtk::CheckButton::builder().label(crate::frontend::SEND_COMBOS_LABEL).focus_on_click(false).build();
+    let scale = gtk::CheckButton::builder().label("Scale to window").active(ui.scale.get()).focus_on_click(false).build();
+    let full = gtk::Button::builder().label("Full screen").focus_on_click(false).build();
+    let u = ui.clone();
+    cad.connect_clicked(move |_| {
+        if let Some(s) = u.session.get() {
+            crate::frontend::send_ctrl_alt_del(s);
+        }
+        u.area.grab_focus();
+    });
+    let u = ui.clone();
+    combos.connect_toggled(move |b| {
+        if b.is_active() != u.combos.get() {
+            toggle_combos(&u);
+        }
+        u.area.grab_focus();
+    });
+    let u = ui.clone();
+    scale.connect_toggled(move |b| {
+        u.scale.set(b.is_active());
+        u.area.queue_draw();
+        u.area.grab_focus();
+    });
+    let u = ui.clone();
+    full.connect_clicked(move |_| {
+        u.window.fullscreen();
+        u.area.grab_focus();
+    });
+    for w in [cad.upcast_ref::<gtk::Widget>(), combos.upcast_ref(), scale.upcast_ref(), full.upcast_ref()] {
+        bar.append(w);
+    }
+    let _ = ui.combos_box.set(combos);
+    let _ = ui.scale_box.set(scale);
+    bar
+}
+
+/// "Send key combinations to remote" on or off (the status bar, Ctrl+Alt+Home).
+fn toggle_combos(ui: &Rc<Ui>) {
+    ui.combos.set(!ui.combos.get());
+    if let Some(b) = ui.combos_box.get() {
+        b.set_active(ui.combos.get());
+    }
+    capture_shortcuts(ui);
+    show_title(ui);
+}
+
+/// The desktop's own shortcuts (Alt+Tab, Super, and on Wayland the
+/// compositor's) come to the window while the combinations go to the server.
+/// GTK asks the desktop, which may ask the user first (GNOME does, once).
+fn capture_shortcuts(ui: &Rc<Ui>) {
+    let Some(toplevel) = ui.window.surface().and_then(|s| s.downcast::<gdk::Toplevel>().ok()) else { return };
+    if ui.combos.get() || ui.window.is_fullscreen() {
+        toplevel.inhibit_system_shortcuts(None::<&gdk::Event>);
+    } else {
+        toplevel.restore_system_shortcuts();
+    }
+}
+
+/// The session's title, and the key combinations' note while that's on.
+fn show_title(ui: &Ui) {
+    ui.window.set_title(Some(&crate::frontend::title_with_note(&ui.title.borrow(), ui.combos.get())));
 }
 
 fn with_ui(f: impl FnOnce(&Rc<Ui>)) {
@@ -296,7 +379,8 @@ fn handle_event(event: Event) {
             if !ui.sized {
                 ui.area.set_content_width(width as i32);
                 ui.area.set_content_height(height as i32);
-                ui.window.set_default_size(width as i32, height as i32);
+                let bar = ui.bar.get().filter(|b| b.is_visible()).map_or(0, |_| STATUS_H);
+                ui.window.set_default_size(width as i32, height as i32 + bar);
             }
             ui.area.queue_draw();
         }
@@ -316,7 +400,8 @@ fn handle_event(event: Event) {
             }
         }
         Event::Title(t) => {
-            ui.window.set_title(Some(&t));
+            *ui.title.borrow_mut() = t.clone();
+            show_title(ui);
             // What it's waiting on ("Server busy, trying again…"): the part
             // of the title before "… ".
             if let Some(connecting) = ui.connecting.borrow().clone() {
@@ -366,7 +451,7 @@ fn fit(ui: &Ui, area_w: f64, area_h: f64, fb_w: usize, fb_h: usize) -> (f64, f64
     let fits = (area_w / fb_w as f64).min(area_h / fb_h as f64);
     // Scaling off is 1:1, but never cut off: with no scroll bars, a window
     // smaller than the session still shows all of it, smaller.
-    let scale = if ui.scale { fits } else { fits.min(1.0) };
+    let scale = if ui.scale.get() { fits } else { fits.min(1.0) };
     ((area_w - fb_w as f64 * scale) / 2.0, (area_h - fb_h as f64 * scale) / 2.0, scale)
 }
 
@@ -564,6 +649,19 @@ fn attach_input(ui: &Rc<Ui>) {
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let u = ui.clone();
     keys.connect_key_pressed(move |_, keyval, keycode, state| {
+        // Ctrl+Alt+Home: key combinations to the remote or not; Ctrl+Alt+End:
+        // Ctrl+Alt+Del, which the desktop keeps. Neither goes to the server.
+        let ctrl_alt = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+        let home = keyval == gdk::Key::Home || keyval == gdk::Key::KP_Home;
+        let end = keyval == gdk::Key::End || keyval == gdk::Key::KP_End;
+        if state.contains(ctrl_alt) && (home || end) {
+            if home {
+                toggle_combos(&u);
+            } else if let Some(s) = u.session.get() {
+                crate::frontend::send_ctrl_alt_del(s);
+            }
+            return glib::Propagation::Stop;
+        }
         let hardware = key_from_hardware(keycode);
         match typed_instead(keyval, state, hardware) {
             Some(Typed::Key(sc, shift)) => type_char(&u, sc, shift),
@@ -709,7 +807,9 @@ fn start_session(config: Config, saved_id: Option<String>) {
         .vexpand(true)
         .focusable(true)
         .build();
-    let window = gtk::Window::builder().title(config.window_title()).child(&area).build();
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    body.append(&area);
+    let window = gtk::Window::builder().title(config.window_title()).child(&body).build();
     if let Some(g) = config.window {
         area.set_content_width(1);
         area.set_content_height(1);
@@ -725,11 +825,27 @@ fn start_session(config: Config, saved_id: Option<String>) {
         inside: Cell::new(false),
         last_thumbnail: Cell::new(None),
         connecting: RefCell::new(None),
-        scale: config.scale,
+        scale: Cell::new(config.scale),
+        combos: Cell::new(false),
+        title: RefCell::new(config.window_title()),
+        bar: OnceCell::new(),
+        combos_box: OnceCell::new(),
+        scale_box: OnceCell::new(),
         sized: config.window.is_some(),
     });
     UI.with(|slot| {
         let _ = slot.set(ui.clone());
+    });
+    let bar = status_bar(&ui);
+    body.append(&bar);
+    let _ = ui.bar.set(bar);
+    // Full screen: no status bar, and the combinations go to the server.
+    let u = ui.clone();
+    window.connect_fullscreened_notify(move |w| {
+        if let Some(bar) = u.bar.get() {
+            bar.set_visible(!w.is_fullscreen());
+        }
+        capture_shortcuts(&u);
     });
     let u = ui.clone();
     area.set_draw_func(move |_, cr, w, h| draw(&u, cr, w, h));

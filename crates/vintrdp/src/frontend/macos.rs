@@ -20,17 +20,18 @@ use objc2_app_kit::{
     NSBorderType, NSGraphicsContext, NSGridCellPlacement, NSGridRowAlignment, NSGridView, NSImage, NSMenu, NSMenuItem, NSPopUpButton, NSResponder, NSScreen,
     NSScrollView, NSProgressIndicator, NSProgressIndicatorStyle, NSSecureTextField, NSSlider, NSStackView, NSImageView, NSColor, NSBezierPath, NSTextAlignment, NSLineBreakMode, NSTextFieldDelegate, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardWriting, NSPasteboardTypeString, NSDragOperation, NSDraggingInfo, NSImageScaling,  NSControlTextEditingDelegate, NSTextField, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
-use objc2_core_foundation::{CFData, CFRetained, CGFloat};
+use objc2_core_foundation::{CFData, CFMachPort, CFRetained, CFRunLoop, CGFloat, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGContext, CGDataProvider, CGImage, CGImageAlphaInfo, CGImageByteOrderInfo,
-    CGAssociateMouseAndMouseCursorPosition, CGInterpolationQuality, CGWarpMouseCursorPosition,
+    CGAssociateMouseAndMouseCursorPosition, CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGInterpolationQuality, CGWarpMouseCursorPosition,
 };
 use objc2_app_kit::{
     NSAboutPanelOptionApplicationIcon, NSAboutPanelOptionApplicationName, NSAboutPanelOptionApplicationVersion,
     NSAboutPanelOptionCredits, NSAboutPanelOptionKey, NSAboutPanelOptionVersion, NSFont, NSFontAttributeName,
     NSForegroundColorAttributeName, NSLinkAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
 };
-use objc2_foundation::{NSArray, NSAttributedString, NSAttributedStringKey, NSData, NSDictionary, NSMutableAttributedString, NSURL, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string};
+use objc2_foundation::{NSArray, NSNumber, NSAttributedString, NSAttributedStringKey, NSData, NSDictionary, NSMutableAttributedString, NSURL, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string};
 
 use vintrdp_core::scancode::{self, Scancode};
 use vintrdp_core::{Config, CursorShape, Event, Frontend, MouseButton, Session};
@@ -279,10 +280,8 @@ fn handle_event(id: u64, event: Event) {
     match event {
         Event::Resized { width, height } => {
             // `-G` gave the window its own size.
-            if view.ivars().geometry.get().is_none() {
-                let size = NSSize::new(width as f64, height as f64);
-                window.setContentSize(size);
-                window.setContentAspectRatio(size);
+            if view.ivars().geometry.get().is_none() && !view.fullscreen() {
+                window.setContentSize(NSSize::new(width as f64, height as f64 + STATUS_H));
             }
             if !view.ivars().connected.get() && !view.ivars().closed.get() {
                 session_connected(&window, &view);
@@ -396,6 +395,13 @@ struct ViewIvars {
     scale: Cell<bool>,
     /// `-G`: the window's size and place, instead of the session's size.
     geometry: Cell<Option<vintrdp_core::WindowGeometry>>,
+    /// "Send key combinations to remote": ⌘Tab, ⌘Space and the like go to the
+    /// server in a window too (in full screen they always do).
+    combos: Cell<bool>,
+    /// The status bar under the session, and its two checkboxes.
+    bar: OnceCell<Retained<NSView>>,
+    combos_box: OnceCell<Retained<NSButton>>,
+    scale_box: OnceCell<Retained<NSButton>>,
     redraw_queued: Arc<AtomicBool>,
     last_thumbnail: Cell<Option<Instant>>,
     /// A Command key is down with nothing pressed since: let go, it's a tap
@@ -486,7 +492,7 @@ define_class!(
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
             const KVK_Q: u16 = 0x0c;
             let cmd = event.modifierFlags().contains(NSEventModifierFlags::Command);
-            let ours = cmd && event.keyCode() != KVK_Q;
+            let ours = cmd && event.keyCode() != KVK_Q && !is_fullscreen_key(event.keyCode(), event.modifierFlags());
             if ours {
                 self.press(event);
             }
@@ -496,6 +502,44 @@ define_class!(
         #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, event: &NSEvent) {
             self.modifier_changed(event);
+        }
+
+        /// Session ▸ Send Key Combinations to Remote, ⌃⌥Home, the status bar.
+        #[unsafe(method(toggleCombos:))]
+        fn toggle_combos(&self, _sender: Option<&AnyObject>) {
+            self.ivars().combos.set(!self.ivars().combos.get());
+            if self.combos_active() {
+                ensure_tap();
+            }
+            self.toggles_changed();
+        }
+
+        /// Session ▸ Send Ctrl+Alt+Del, ⌃⌥End, the status bar.
+        #[unsafe(method(sendCtrlAltDel:))]
+        fn send_cad(&self, _sender: Option<&AnyObject>) {
+            if let Some(s) = self.session() {
+                crate::frontend::send_ctrl_alt_del(s);
+            }
+            self.refocus();
+        }
+
+        /// Session ▸ Scale to Window, the status bar.
+        #[unsafe(method(toggleScale:))]
+        fn toggle_scale(&self, _sender: Option<&AnyObject>) {
+            self.ivars().scale.set(!self.ivars().scale.get());
+            self.setNeedsDisplay(true);
+            self.toggles_changed();
+        }
+
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            let state = |on: bool| if on { NSControlStateValueOn } else { NSControlStateValueOff };
+            match item.action() {
+                Some(a) if a == sel!(toggleCombos:) => item.setState(state(self.ivars().combos.get())),
+                Some(a) if a == sel!(toggleScale:) => item.setState(state(self.ivars().scale.get())),
+                _ => {}
+            }
+            true
         }
 
         #[unsafe(method(mouseDown:))]
@@ -583,6 +627,17 @@ define_class!(
             }
         }
 
+        #[unsafe(method(windowDidEnterFullScreen:))]
+        fn window_did_enter_full_screen(&self, _n: &NSNotification) {
+            self.layout_bar();
+            ensure_tap();
+        }
+
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn window_did_exit_full_screen(&self, _n: &NSNotification) {
+            self.layout_bar();
+        }
+
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _n: &NSNotification) {
             // ⌘-Tab away is no Windows-key tap, and gives the pointer back.
@@ -610,6 +665,49 @@ impl RdpView {
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), size);
         // SAFETY: NSView's designated initializer.
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    /// The window is in macOS's full screen.
+    fn fullscreen(&self) -> bool {
+        self.window().is_some_and(|w| w.styleMask().contains(NSWindowStyleMask::FullScreen))
+    }
+
+    /// Key combinations go to the server now.
+    fn combos_active(&self) -> bool {
+        self.ivars().combos.get() || self.fullscreen()
+    }
+
+    /// The keyboard back to the session after a click on the status bar.
+    fn refocus(&self) {
+        if let Some(w) = self.window() {
+            w.makeFirstResponder(Some(self));
+        }
+    }
+
+    /// A toggle changed: the status bar's boxes, the title's note.
+    fn toggles_changed(&self) {
+        let state = |on: bool| if on { NSControlStateValueOn } else { NSControlStateValueOff };
+        if let Some(b) = self.ivars().combos_box.get() {
+            b.setState(state(self.ivars().combos.get()));
+        }
+        if let Some(b) = self.ivars().scale_box.get() {
+            b.setState(state(self.ivars().scale.get()));
+        }
+        if let Some(w) = self.window() {
+            self.show_title(&w);
+        }
+        self.refocus();
+    }
+
+    /// The status bar along the bottom in a window; none in full screen.
+    fn layout_bar(&self) {
+        // SAFETY: reading the view's own superview, on the main thread.
+        let (Some(bar), Some(content)) = (self.ivars().bar.get(), unsafe { self.superview() }) else { return };
+        let b = content.bounds();
+        let h = if self.fullscreen() { 0.0 } else { STATUS_H };
+        bar.setHidden(h == 0.0);
+        bar.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(b.size.width, STATUS_H)));
+        self.setFrame(NSRect::new(NSPoint::new(0.0, h), NSSize::new(b.size.width, (b.size.height - h).max(0.0))));
     }
 
     /// The window is closing: save its picture, disconnect, and once the
@@ -671,6 +769,7 @@ impl RdpView {
             _ => "",
         };
         let base = title.split(" \u{2014} ").next().unwrap_or(&title).to_string();
+        let base = crate::frontend::title_with_note(&base, self.ivars().combos.get());
         window.setTitle(&NSString::from_str(&format!("{base}{hint}")));
     }
 
@@ -989,7 +1088,19 @@ fn make_window(mtm: MainThreadMarker, view: &RdpView, config: &Config) -> Retain
         w
     };
     window.setTitle(&NSString::from_str(&config.window_title()));
-    window.setContentView(Some(view));
+    // The session above the status bar, in one view that fills the window.
+    let (w, h) = (config.width as f64, config.height as f64);
+    let content = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h + STATUS_H)));
+    view.setFrame(NSRect::new(NSPoint::new(0.0, STATUS_H), NSSize::new(w, h)));
+    view.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable);
+    let bar = status_bar(mtm, view);
+    bar.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, STATUS_H)));
+    bar.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable | objc2_app_kit::NSAutoresizingMaskOptions::ViewMaxYMargin);
+    content.addSubview(view);
+    content.addSubview(&bar);
+    let _ = view.ivars().bar.set(bar);
+    window.setContentView(Some(&content));
+    window.setContentSize(NSSize::new(w, h + STATUS_H));
     window.setDelegate(Some(ProtocolObject::from_ref(view)));
     window.setAcceptsMouseMovedEvents(true);
     // SAFETY: AppKit's own pasteboard type constant.
@@ -997,6 +1108,143 @@ fn make_window(mtm: MainThreadMarker, view: &RdpView, config: &Config) -> Retain
     window.makeFirstResponder(Some(view));
     // Shown once the server sends a screen (session_connected).
     window
+}
+
+// ---------------------------------------------------------------------------
+// The status bar, and key combinations macOS keeps for itself
+
+/// The status bar's height.
+const STATUS_H: f64 = 30.0;
+
+/// Send Ctrl+Alt+Del, Send key combinations to remote, Scale to window and
+/// Full screen, under the session in a window. Windows and GTK have the same.
+fn status_bar(mtm: MainThreadMarker, view: &RdpView) -> Retained<NSView> {
+    // SAFETY: the view lives as long as the window and implements these actions;
+    // toggleFullScreen: has a nil target, which reaches the window.
+    let (cad, combos, scale, full) = unsafe {
+        (
+            NSButton::buttonWithTitle_target_action(&NSString::from_str(crate::frontend::SEND_CAD_LABEL), Some(view), Some(sel!(sendCtrlAltDel:)), mtm),
+            NSButton::checkboxWithTitle_target_action(&NSString::from_str(crate::frontend::SEND_COMBOS_LABEL), Some(view), Some(sel!(toggleCombos:)), mtm),
+            NSButton::checkboxWithTitle_target_action(ns_string!("Scale to window"), Some(view), Some(sel!(toggleScale:)), mtm),
+            NSButton::buttonWithTitle_target_action(ns_string!("Full screen"), None, Some(sel!(toggleFullScreen:)), mtm),
+        )
+    };
+    for b in [&cad, &full] {
+        b.setControlSize(objc2_app_kit::NSControlSize::Small);
+        b.setFont(Some(&objc2_app_kit::NSFont::systemFontOfSize(objc2_app_kit::NSFont::smallSystemFontSize())));
+    }
+    for b in [&combos, &scale] {
+        b.setControlSize(objc2_app_kit::NSControlSize::Small);
+        b.setFont(Some(&objc2_app_kit::NSFont::systemFontOfSize(objc2_app_kit::NSFont::smallSystemFontSize())));
+    }
+    scale.setState(if view.ivars().scale.get() { NSControlStateValueOn } else { NSControlStateValueOff });
+    let cells: [&NSView; 4] = [&cad, &combos, &scale, &full];
+    let row = NSStackView::stackViewWithViews(&NSArray::from_slice(&cells), mtm);
+    row.setSpacing(12.0);
+    row.setEdgeInsets(objc2_foundation::NSEdgeInsets { top: 0.0, left: 8.0, bottom: 0.0, right: 8.0 });
+    let _ = view.ivars().combos_box.set(combos);
+    let _ = view.ivars().scale_box.set(scale);
+    Retained::into_super(row)
+}
+
+/// ⌃⌘F: full screen, which stays with macOS.
+fn is_fullscreen_key(code: u16, flags: NSEventModifierFlags) -> bool {
+    const KVK_F: u16 = 0x03;
+    code == KVK_F && flags.contains(NSEventModifierFlags::Control | NSEventModifierFlags::Command)
+}
+
+use std::ffi::c_void;
+use std::ptr::NonNull;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+    static kAXTrustedCheckOptionPrompt: *const c_void;
+}
+
+thread_local! {
+    /// The event tap that takes ⌘Tab, ⌘Space and Ctrl+arrows for a session.
+    static TAP: RefCell<Option<CFRetained<CFMachPort>>> = const { RefCell::new(None) };
+    static ASKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// macOS hands ⌘Tab, ⌘Space, ⌘⇧3 and Ctrl+arrows to itself before any app
+/// sees them; an event tap can take them first, once vintrdp may control the
+/// computer (Privacy & Security ▸ Accessibility). Without that, macOS asks,
+/// once a run, and they stay with it meanwhile.
+fn ensure_tap() {
+    if TAP.with(|t| t.borrow().is_some()) {
+        return;
+    }
+    // SAFETY: ApplicationServices' functions and constant, with a dictionary
+    // of the key they document.
+    unsafe {
+        if !AXIsProcessTrusted() {
+            if !ASKED.replace(true) {
+                let key: &NSString = &*kAXTrustedCheckOptionPrompt.cast::<NSString>();
+                let yes = NSNumber::new_bool(true);
+                let options = NSDictionary::from_slices(&[key], &[&*yes]);
+                AXIsProcessTrustedWithOptions(Retained::as_ptr(&options).cast());
+            }
+            return;
+        }
+        let mask = (1u64 << CGEventType::KeyDown.0) | (1u64 << CGEventType::KeyUp.0);
+        let Some(tap) = CGEvent::tap_create(
+            CGEventTapLocation::SessionEventTap,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            mask,
+            Some(tap_callback),
+            std::ptr::null_mut(),
+        ) else {
+            return;
+        };
+        let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else { return };
+        if let Some(main) = CFRunLoop::main() {
+            main.add_source(Some(&source), kCFRunLoopCommonModes);
+        }
+        TAP.with(|t| *t.borrow_mut() = Some(tap));
+    }
+}
+
+/// On the main run loop: a key with ⌘ (but ⌘Q, ⌃⌘F), or Ctrl with an arrow,
+/// goes to the key session window when its combinations go to the server.
+unsafe extern "C-unwind" fn tap_callback(_proxy: CGEventTapProxy, kind: CGEventType, event: NonNull<CGEvent>, _info: *mut c_void) -> *mut CGEvent {
+    let pass = event.as_ptr();
+    if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
+        TAP.with(|t| {
+            if let Some(t) = t.borrow().as_ref() {
+                CGEvent::tap_enable(t, true);
+            }
+        });
+        return pass;
+    }
+    let Some(mtm) = MainThreadMarker::new() else { return pass };
+    // SAFETY: the event the tap was given, valid for the call.
+    let cg = unsafe { event.as_ref() };
+    let flags = CGEvent::flags(Some(cg));
+    let code = CGEvent::integer_value_field(Some(cg), CGEventField::KeyboardEventKeycode) as u16;
+    const KVK_Q: u16 = 0x0c;
+    let cmd = flags.contains(CGEventFlags::MaskCommand);
+    let ctrl = flags.contains(CGEventFlags::MaskControl);
+    let ours = (cmd && code != KVK_Q && !(ctrl && code == 0x03)) || (ctrl && (0x7b..=0x7e).contains(&code));
+    if !ours {
+        return pass;
+    }
+    let Some(key) = NSApplication::sharedApplication(mtm).keyWindow() else { return pass };
+    let Some(view) = session_views().into_iter().find(|v| v.window().as_deref() == Some(&*key)) else { return pass };
+    if !view.ivars().connected.get() || !view.combos_active() {
+        return pass;
+    }
+    let Some(ns) = NSEvent::eventWithCGEvent(cg) else { return pass };
+    if kind == CGEventType::KeyDown {
+        view.press(&ns);
+    } else {
+        // SAFETY: the view's own keyUp:, with a key event.
+        let _: () = unsafe { msg_send![&*view, keyUp: &*ns] };
+    }
+    std::ptr::null_mut()
 }
 
 // ---------------------------------------------------------------------------
@@ -1344,6 +1592,34 @@ fn install_menu(app: &NSApplication, mtm: MainThreadMarker) {
         edit_menu.addItem(&item);
     }
     edit_item.setSubmenu(Some(&edit_menu));
+
+    // Session: for the key session window (a nil target reaches its view).
+    let session_item = NSMenuItem::new(mtm);
+    menubar.addItem(&session_item);
+    let session_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Session"));
+    // ⌃⌥Home and ⌃⌥End, as Ctrl+Alt+Home and Ctrl+Alt+End on Windows and Linux.
+    const HOME: char = '\u{f729}';
+    const END: char = '\u{f72b}';
+    let items: [(&str, objc2::runtime::Sel, Option<char>); 3] = [
+        ("Send Key Combinations to Remote", sel!(toggleCombos:), Some(HOME)),
+        ("Send Ctrl+Alt+Del", sel!(sendCtrlAltDel:), Some(END)),
+        ("Scale to Window", sel!(toggleScale:), None),
+    ];
+    for (title, action, key) in items {
+        let key = key.map(String::from).unwrap_or_default();
+        // SAFETY: the session view's actions; a nil target reaches the first responder.
+        let item = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(title), Some(action), &NSString::from_str(&key)) };
+        if !key.is_empty() {
+            item.setKeyEquivalentModifierMask(NSEventModifierFlags::Control | NSEventModifierFlags::Option);
+        }
+        session_menu.addItem(&item);
+    }
+    session_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    // SAFETY: NSWindow's action; a nil target reaches the key window.
+    let full = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), ns_string!("Enter Full Screen"), Some(sel!(toggleFullScreen:)), ns_string!("f")) };
+    full.setKeyEquivalentModifierMask(NSEventModifierFlags::Control | NSEventModifierFlags::Command);
+    session_menu.addItem(&full);
+    session_item.setSubmenu(Some(&session_menu));
 
     // Window: the manager, then AppKit's list of open windows (the sessions).
     let window_item = NSMenuItem::new(mtm);

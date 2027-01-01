@@ -45,3 +45,34 @@ pub use gtk::run;
 mod windows;
 #[cfg(windows)]
 pub use windows::run;
+
+// ---------------------------------------------------------------------------
+// Shared by every front end: the session window's key commands, so all three
+// say and do the same.
+
+/// The toggle that sends the local system's key combinations (Alt+Tab, the
+/// Windows key, Alt+Esc, Ctrl+Esc...) to the remote even in a window. In full
+/// screen they always go there.
+#[allow(dead_code)]
+pub const SEND_COMBOS_LABEL: &str = "Send key combinations to remote";
+/// The window title's note while that toggle is on, like a Caps Lock light.
+#[allow(dead_code)]
+pub const SEND_COMBOS_NOTE: &str = "key combinations go to the remote";
+#[allow(dead_code)]
+pub const SEND_CAD_LABEL: &str = "Send Ctrl+Alt+Del";
+
+/// The window title with the toggle's note when it's on.
+#[allow(dead_code)]
+pub fn title_with_note(title: &str, combos: bool) -> String {
+    if combos { format!("{title} \u{2014} {SEND_COMBOS_NOTE}") } else { title.to_string() }
+}
+
+/// Ctrl+Alt+Del, which the local system keeps for itself, as key events.
+#[allow(dead_code)]
+pub fn send_ctrl_alt_del(session: &vintrdp_core::Session) {
+    use vintrdp_core::scancode::{LALT, LCTRL};
+    const DELETE: vintrdp_core::scancode::Scancode = (0x53, true);
+    for (key, down) in [(LCTRL, true), (LALT, true), (DELETE, true), (DELETE, false), (LALT, false), (LCTRL, false)] {
+        session.key(key.0, key.1, down);
+    }
+}

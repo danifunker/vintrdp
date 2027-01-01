@@ -11,7 +11,9 @@
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod combos;
 mod progress;
+mod status;
 mod theme;
 
 use std::cell::{Cell, RefCell};
@@ -28,7 +30,10 @@ use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_CANCEL, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_NUMLOCK, VK_PAUSE, VK_SCROLL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_CANCEL, VK_CAPITAL, VK_CONTROL, VK_END, VK_ESCAPE, VK_HOME, VK_LWIN, VK_MENU, VK_NUMLOCK,
+    VK_PAUSE, VK_RWIN, VK_SCROLL, VK_SPACE, VK_TAB,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, GPFIDL_DEFAULT, GPFIDL_FLAGS, HDROP, SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -310,6 +315,7 @@ unsafe fn register_classes() {
     class(w!("VintrdpSession"), Some(session_proc), WNDCLASS_STYLES(0), HBRUSH::default());
     class(w!("VintrdpBar"), Some(bar_proc), WNDCLASS_STYLES(0), face);
     progress::register_class();
+    status::register_class();
 }
 
 // ---------------------------------------------------------------------------
@@ -344,6 +350,8 @@ struct SessionUi {
     bar: Option<HWND>,
     /// Until the first screen: "Connecting to name…", over the progress window.
     connecting: Option<String>,
+    /// The title the session gave the window (see `show_title`).
+    title: String,
     /// `-G`: the window's size and place, used once instead of the session's size.
     geometry: Option<WindowGeometry>,
     /// The window is where `-G` put it: the session's size no longer moves it.
@@ -418,6 +426,14 @@ impl Frontend for WinFrontend {
     }
 }
 
+/// The session window's client area less the status bar: where the session goes.
+unsafe fn session_area(hwnd: HWND) -> RECT {
+    let mut client = RECT::default();
+    let _ = GetClientRect(hwnd, &mut client);
+    client.bottom = (client.bottom - status::height(hwnd)).max(0);
+    client
+}
+
 /// The pointer is over the session window's client area, with nothing (a
 /// menu, another window) in front of it there.
 unsafe fn pointer_over_session(hwnd: HWND) -> bool {
@@ -425,8 +441,7 @@ unsafe fn pointer_over_session(hwnd: HWND) -> bool {
     if GetCursorPos(&mut point).is_err() || WindowFromPoint(point) != hwnd {
         return false;
     }
-    let mut client = RECT::default();
-    let _ = GetClientRect(hwnd, &mut client);
+    let client = session_area(hwnd);
     ScreenToClient(hwnd, &mut point).as_bool() && point.x >= 0 && point.y >= 0 && point.x < client.right && point.y < client.bottom
 }
 
@@ -478,7 +493,8 @@ fn handle_event(event: Event) {
                 }
             }
             Event::Title(t) => {
-                set_text(hwnd, &t);
+                with_session(|ui| ui.title = t.clone());
+                show_title(hwnd);
                 // What it's waiting on ("Server busy, trying again…"): the
                 // part of the title before "… ".
                 if let Some(connecting) = with_session(|ui| ui.connecting.clone()).flatten() {
@@ -586,8 +602,9 @@ unsafe fn size_session_window(hwnd: HWND, width: i32, height: i32) {
         work = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
     }
     let (work_w, work_h) = (work.right - work.left, work.bottom - work.top);
+    let bar = status::height(hwnd);
     let frame = |client_w: i32, client_h: i32| {
-        let mut rect = RECT { left: 0, top: 0, right: client_w, bottom: client_h };
+        let mut rect = RECT { left: 0, top: 0, right: client_w, bottom: client_h + bar };
         adjust_window_rect(&mut rect, WS_OVERLAPPEDWINDOW, dpi);
         (rect.right - rect.left, rect.bottom - rect.top)
     };
@@ -605,7 +622,7 @@ unsafe fn size_session_window(hwnd: HWND, width: i32, height: i32) {
     let (mut w, mut h) = frame(client_w, client_h);
     if (w > work_w || h > work_h) && SCALE_TO_WINDOW.load(Ordering::Relaxed) && client_w > 0 && client_h > 0 {
         // The frame's share stays; the session's part shrinks in its own shape.
-        let (extra_w, extra_h) = (w - client_w, h - client_h);
+        let (extra_w, extra_h) = (w - client_w, h - client_h); // the frame and the status bar
         let scale = ((work_w - extra_w) as f64 / client_w as f64).min((work_h - extra_h) as f64 / client_h as f64);
         (client_w, client_h) = ((client_w as f64 * scale) as i32, (client_h as f64 * scale) as i32);
         (w, h) = frame(client_w, client_h);
@@ -626,7 +643,7 @@ unsafe fn start_session(mut config: Config, saved_id: Option<String>) {
         WINDOW_EX_STYLE(0),
         w!("VintrdpSession"),
         PCWSTR(title.as_ptr()),
-        WS_OVERLAPPEDWINDOW,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         800,
@@ -652,6 +669,7 @@ unsafe fn start_session(mut config: Config, saved_id: Option<String>) {
             restore: None,
             bar: None,
             connecting: None,
+            title: config.window_title(),
             geometry: config.window,
             placed: false,
         });
@@ -663,6 +681,10 @@ unsafe fn start_session(mut config: Config, saved_id: Option<String>) {
     let _ = AppendMenuW(menu, MF_STRING, FULLSCREEN_COMMAND, w!("&Full screen\tCtrl+Alt+Break"));
     let checked = if config.scale { MF_CHECKED } else { MF_UNCHECKED };
     let _ = AppendMenuW(menu, MF_STRING | checked, SCALE_COMMAND, w!("&Scale to window"));
+    let _ = AppendMenuW(menu, MF_STRING, COMBOS_COMMAND, w!("Send &key combinations to remote\tCtrl+Alt+Home"));
+    let _ = AppendMenuW(menu, MF_STRING, CAD_COMMAND, w!("Send Ctrl+Alt+&Del\tCtrl+Alt+End"));
+    status::create(hwnd);
+    combos::install();
     if config.fullscreen {
         // The session the size of the screen. The window behind full screen
         // has its shape, so leaving full screen shows it without black bars.
@@ -752,8 +774,7 @@ unsafe fn update_session_scroll(hwnd: HWND) {
     let size = current_session().and_then(|s| s.with_framebuffer(|w, h, _| (w as i32, h as i32)));
     let mut last = None;
     for _ in 0..4 {
-        let mut client = RECT::default();
-        let _ = GetClientRect(hwnd, &mut client);
+        let client = session_area(hwnd);
         if last == Some((client.right, client.bottom)) {
             break;
         }
@@ -787,6 +808,46 @@ unsafe fn update_session_scroll(hwnd: HWND) {
 const FULLSCREEN_COMMAND: usize = 0x10;
 /// Its item for "Scale to window" (see `session_fit`).
 const SCALE_COMMAND: usize = 0x20;
+/// "Send key combinations to remote" (see `combos`) and "Send Ctrl+Alt+Del".
+const COMBOS_COMMAND: usize = 0x30;
+const CAD_COMMAND: usize = 0x40;
+
+/// "Scale to window" on or off, from the menu or the status bar.
+unsafe fn toggle_scale(hwnd: HWND) {
+    SCALE_TO_WINDOW.fetch_xor(true, Ordering::Relaxed);
+    sync_toggles(hwnd);
+    update_session_scroll(hwnd);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+/// "Send key combinations to remote" on or off: the menu, the status bar,
+/// Ctrl+Alt+Home. The title says so while it's on.
+unsafe fn toggle_combos(hwnd: HWND) {
+    combos::set(!combos::on());
+    sync_toggles(hwnd);
+    show_title(hwnd);
+}
+
+/// The menu's ticks and the status bar's boxes, as the settings are.
+unsafe fn sync_toggles(hwnd: HWND) {
+    let menu = GetSystemMenu(hwnd, false);
+    for (item, on) in [(SCALE_COMMAND, SCALE_TO_WINDOW.load(Ordering::Relaxed)), (COMBOS_COMMAND, combos::on())] {
+        let _ = CheckMenuItem(menu, item as u32, (MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED }).0);
+    }
+    status::sync();
+}
+
+/// The session's title, and the key combinations' note while that's on.
+unsafe fn show_title(hwnd: HWND) {
+    let title = with_session(|ui| ui.title.clone()).unwrap_or_default();
+    set_text(hwnd, &crate::frontend::title_with_note(&title, combos::on()));
+}
+
+fn send_ctrl_alt_del() {
+    if let Some(session) = current_session() {
+        crate::frontend::send_ctrl_alt_del(&session);
+    }
+}
 /// The bar's buttons.
 const BAR_MINIMISE: usize = 1;
 const BAR_WINDOW: usize = 2;
@@ -837,9 +898,10 @@ unsafe fn set_fullscreen(hwnd: HWND, on: bool) {
     } else {
         hide_bar();
         let rect = with_session(|ui| ui.restore.take()).flatten().unwrap_or_default();
-        (WS_OVERLAPPEDWINDOW, HWND_NOTOPMOST, rect)
+        (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, HWND_NOTOPMOST, rect)
     };
     SetWindowLongPtrW(hwnd, GWL_STYLE, (style | WS_VISIBLE | bars).0 as _);
+    status::show(hwnd, !on);
     let flags = SWP_FRAMECHANGED | SWP_SHOWWINDOW;
     let _ = SetWindowPos(hwnd, Some(after), rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, flags);
     update_session_scroll(hwnd);
@@ -1016,8 +1078,7 @@ unsafe fn session_scrolled(hwnd: HWND, bar: SCROLLBAR_CONSTANTS, wparam: WPARAM)
 unsafe fn paint_session(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
-    let mut client = RECT::default();
-    let _ = GetClientRect(hwnd, &mut client);
+    let client = session_area(hwnd);
     let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
     let (scroll, fit) = (session_scroll(), session_fit());
     let drawn = current_session().and_then(|session| {
@@ -1072,8 +1133,7 @@ unsafe fn paint_session(hwnd: HWND) {
 
 /// A client-area position in session pixels.
 unsafe fn to_session(hwnd: HWND, x: i32, y: i32) -> Option<(u16, u16)> {
-    let mut client = RECT::default();
-    let _ = GetClientRect(hwnd, &mut client);
+    let client = session_area(hwnd);
     let (scroll, fit) = (session_scroll(), session_fit());
     current_session()?.with_framebuffer(|w, h, _| {
         let dest = place(&client, w, h, scroll, fit);
@@ -1091,9 +1151,9 @@ unsafe fn warp_pointer(hwnd: HWND, x: i32, y: i32) {
     if GetForegroundWindow() != hwnd {
         return;
     }
-    let mut client = RECT::default();
+    let client = session_area(hwnd);
     let mut now = POINT::default();
-    if GetClientRect(hwnd, &mut client).is_err() || GetCursorPos(&mut now).is_err() || !ScreenToClient(hwnd, &mut now).as_bool() {
+    if GetCursorPos(&mut now).is_err() || !ScreenToClient(hwnd, &mut now).as_bool() {
         return;
     }
     let inside = |p: &POINT| p.x >= client.left && p.y >= client.top && p.x < client.right && p.y < client.bottom;
@@ -1239,6 +1299,7 @@ unsafe extern "system" fn session_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             return LRESULT(0);
         }
         WM_SIZE => {
+            status::layout(hwnd);
             update_session_scroll(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -1251,10 +1312,15 @@ unsafe extern "system" fn session_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             return LRESULT(0);
         }
         WM_SYSCOMMAND if wparam.0 & 0xfff0 == SCALE_COMMAND => {
-            let on = !SCALE_TO_WINDOW.fetch_xor(true, Ordering::Relaxed);
-            let _ = CheckMenuItem(GetSystemMenu(hwnd, false), SCALE_COMMAND as u32, (MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED }).0);
-            update_session_scroll(hwnd);
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            toggle_scale(hwnd);
+            return LRESULT(0);
+        }
+        WM_SYSCOMMAND if wparam.0 & 0xfff0 == COMBOS_COMMAND => {
+            toggle_combos(hwnd);
+            return LRESULT(0);
+        }
+        WM_SYSCOMMAND if wparam.0 & 0xfff0 == CAD_COMMAND => {
+            send_ctrl_alt_del();
             return LRESULT(0);
         }
         WM_ACTIVATE => fullscreen_activated(hwnd, wparam.0 & 0xffff != 0, HWND(lparam.0 as *mut c_void)),
@@ -1275,6 +1341,17 @@ unsafe extern "system" fn session_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if brk && held(VK_CONTROL) && held(VK_MENU) {
                 if down {
                     set_fullscreen(hwnd, !is_fullscreen());
+                }
+                return LRESULT(0);
+            }
+            // Ctrl+Alt+Home: key combinations to the remote or not; Ctrl+Alt+End:
+            // Ctrl+Alt+Del, which no program can catch. Neither goes to the server.
+            let vk = VIRTUAL_KEY(wparam.0 as u16);
+            if (vk == VK_HOME || vk == VK_END) && held(VK_CONTROL) && held(VK_MENU) {
+                if down && vk == VK_HOME {
+                    toggle_combos(hwnd);
+                } else if down {
+                    send_ctrl_alt_del();
                 }
                 return LRESULT(0);
             }
