@@ -273,8 +273,10 @@ vintrdp -u dani -p secret vnc://mac.local    # macOS Screen Sharing
   times to keep it quick, so a key's echo shows up about 50 ms sooner
   (`VINTRDP_VNC_NUDGE=0` turns that off). With `-v`, vintrdp reports updates per
   second, bandwidth and the wait for each update every five seconds.
-- **Keyboard and mouse,** including the wheel, and the clipboard both ways (text
-  in Latin-1, as VNC has it). QEMU's VNC server gets the keys as scancodes, so the
+- **Keyboard and mouse,** including the wheel, and the clipboard both ways:
+  text in any script with TightVNC 2.8.53 or later (its own UTF-8 messages,
+  offered when it logs in by Tight's security type), else in Latin-1, as VNC
+  has it. QEMU's VNC server gets the keys as scancodes, so the
   keyboard layout doesn't matter there.
 - **A guest with only a relative mouse** (QEMU with a PS/2 mouse and no USB
   tablet): on macOS, vintrdp asks QEMU which kind of mouse the guest has. If
@@ -545,8 +547,10 @@ These environment variables make vintrdp log what it's doing:
 - On Windows, message boxes and the About box stay light in dark mode.
 - On Windows, Ctrl+Esc opens your own Start menu, not the server's, also in
   full screen.
-- VNC has no sound, file transfer or shared folder, and its clipboard carries
-  Latin-1 text only (an accented letter yes, a Greek one no).
+- VNC has no sound, file transfer or shared folder. Its clipboard carries text
+  in any script only with TightVNC 2.8.53 or later; other servers get Latin-1
+  (an accented letter yes, a Greek one no). The Extended Clipboard of TigerVNC
+  and UltraVNC isn't supported yet.
 - Full screen is only on Windows so far, and only from the command line or in a
   session: the connection form has no option for it yet.
 

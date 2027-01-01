@@ -128,6 +128,11 @@ pub struct ServerInit {
     pub minor: u32,
 }
 
+/// Bytes as Latin-1 text: each one the character of its number.
+fn latin1(bytes: Vec<u8>) -> String {
+    bytes.into_iter().map(char::from).collect()
+}
+
 /// Split a connection into its reading and sending sides.
 pub fn client(tcp: TcpStream) -> (Client, Sender) {
     let writer = Arc::new(Writer::new(Arc::new(tcp)));
@@ -136,6 +141,7 @@ pub fn client(tcp: TcpStream) -> (Client, Sender) {
         relative: AtomicBool::new(false),
         size: Mutex::new((0, 0)),
         continuous: AtomicBool::new(false),
+        utf8_clipboard: AtomicBool::new(false),
         pointer: Arc::new(Mutex::new(None)),
         nudger: Mutex::new(None),
     });
@@ -152,6 +158,9 @@ struct State {
     size: Mutex<(u16, u16)>,
     /// The server sends updates continuously, unasked.
     continuous: AtomicBool,
+    /// Clipboard text goes both ways in UTF-8, in TightVNC's own messages
+    /// (see [`UTF8_CLIPBOARD`]), rather than Latin-1 cut text.
+    utf8_clipboard: AtomicBool,
     /// The last PointerEvent sent; held while one is sent.
     pointer: Arc<Mutex<Option<[u8; 6]>>>,
     /// Key presses for the thread that nudges QEMU (see `Sender::send`).
@@ -223,6 +232,17 @@ const END_OF_CONTINUOUS_UPDATES: u8 = 150;
 const FENCE: u8 = 248;
 const FENCE_REQUEST: u32 = 1 << 31;
 
+/// TightVNC (2.8.53 on) carries clipboard text in UTF-8 in messages of its
+/// own; RFB's cut text is Latin-1. Its types have four bytes, starting 252:
+/// a text in UTF-8, either way, and the client's word that it takes them.
+const TIGHT_MESSAGE: u8 = 0xfc;
+const UTF8_TEXT: [u8; 4] = [TIGHT_MESSAGE, 0, 2, 0];
+const TAKES_UTF8: [u8; 4] = [TIGHT_MESSAGE, 0, 2, 1];
+/// A server that logs in by Tight's security type names them in the
+/// capability lists after ServerInit (code, vendor, name): the text it sends,
+/// the text it takes, and the word. With all three, we take UTF-8.
+const UTF8_CLIPBOARD: [[u8; 16]; 3] = [*b"\xfc\0\x02\0TGHTUTF8CUTS", *b"\xfc\0\x02\0TGHTUTF8CUTC", *b"\xfc\0\x02\x01TGHTUTF8CUTE"];
+
 impl Client {
     /// Version, logon, ServerInit; then set our pixel format and encodings
     /// and ask for the whole screen. Calls `host.resize`.
@@ -240,18 +260,33 @@ impl Client {
         let (width, height) = (r.u16()?, r.u16()?);
         r.skip(16)?; // the server's pixel format; we set ours
         let name = r.string()?;
+        let mut utf8_clipboard = false;
         if logon.tight {
             // Tight's capability lists: server and client messages, encodings.
             let (s, c, e) = (r.u16()?, r.u16()?, r.u16()?);
-            r.skip(2 + (s as usize + c as usize + e as usize) * 16)?;
+            r.skip(2)?;
+            let mut named = Vec::new();
+            for _ in 0..s as usize + c as usize + e as usize {
+                let mut capability = [0u8; 16];
+                r.read_into(&mut capability)?;
+                named.push(capability);
+            }
+            utf8_clipboard = UTF8_CLIPBOARD.iter().all(|c| named.contains(c));
         }
+        self.state.utf8_clipboard.store(utf8_clipboard, Ordering::Release);
         if settings.verbose {
             eprintln!("vintrdp: VNC desktop {name:?}, {width}x{height}, RFB 3.{minor}");
+            if utf8_clipboard {
+                eprintln!("vintrdp: VNC clipboard in UTF-8 (TightVNC's)");
+            }
         }
 
         let pf = Pf::ours(settings.depth);
         let mut m = vec![SET_PIXEL_FORMAT, 0, 0, 0];
         m.extend(pf.to_bytes());
+        if utf8_clipboard {
+            m.extend(TAKES_UTF8);
+        }
         let mut encodings = decode::encodings(&pf);
         if settings.relative_pointer {
             encodings.push(decode::POINTER_TYPE_CHANGE);
@@ -331,9 +366,21 @@ impl Client {
                         self.reader.skip(len.unsigned_abs() as usize)?;
                     } else {
                         let bytes = self.reader.bytes(len as usize)?;
-                        let text: String = bytes.iter().map(|&b| b as char).collect();
-                        host.clipboard(text.replace("\r\n", "\n"));
+                        host.clipboard(latin1(bytes).replace("\r\n", "\n"));
                     }
+                }
+                TIGHT_MESSAGE => {
+                    let mut kind = [TIGHT_MESSAGE, 0, 0, 0];
+                    self.reader.read_into(&mut kind[1..])?;
+                    if kind != UTF8_TEXT {
+                        // Its length is unknown, so nothing after it can be read.
+                        return Err(bad(format!("unknown TightVNC message {:#010x}", u32::from_be_bytes(kind))));
+                    }
+                    let len = self.reader.u32()?;
+                    let bytes = self.reader.bytes(len as usize)?;
+                    // Not UTF-8 after all: Latin-1, as cut text would be.
+                    let text = String::from_utf8(bytes).unwrap_or_else(|e| latin1(e.into_bytes()));
+                    host.clipboard(text.replace("\r\n", "\n"));
                 }
                 END_OF_CONTINUOUS_UPDATES => {
                     // The server can send updates continuously (it says so
@@ -485,6 +532,8 @@ pub struct Batch {
     keys: bool,
     /// Its last PointerEvent.
     pointer: Option<[u8; 6]>,
+    /// Clipboard text in UTF-8 (see [`State::utf8_clipboard`]).
+    utf8_clipboard: bool,
 }
 
 impl Batch {
@@ -532,12 +581,20 @@ impl Batch {
         self.relative
     }
 
-    /// Clipboard text for the server, in Latin-1 as RFB has it.
+    /// Clipboard text for the server: in UTF-8 to a TightVNC that takes it,
+    /// else in Latin-1 as RFB has it. Newlines are bare either way; TightVNC
+    /// for Windows makes a pair of each.
     pub fn clipboard(&mut self, text: &str) {
-        let text: Vec<u8> = text.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect();
-        self.bytes.extend([CLIENT_CUT_TEXT, 0, 0, 0]);
-        self.bytes.extend((text.len() as u32).to_be_bytes());
-        self.bytes.extend(text);
+        let text = text.replace("\r\n", "\n");
+        let bytes: Vec<u8> = if self.utf8_clipboard {
+            self.bytes.extend(UTF8_TEXT);
+            text.into_bytes()
+        } else {
+            self.bytes.extend([CLIENT_CUT_TEXT, 0, 0, 0]);
+            text.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect()
+        };
+        self.bytes.extend((bytes.len() as u32).to_be_bytes());
+        self.bytes.extend(bytes);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -548,7 +605,12 @@ impl Batch {
 impl Sender {
     /// An empty batch, knowing what the server takes.
     pub fn batch(&self) -> Batch {
-        Batch { qemu_keys: self.state.qemu_keys.load(Ordering::Acquire), relative: self.state.relative.load(Ordering::Acquire), ..Batch::default() }
+        Batch {
+            qemu_keys: self.state.qemu_keys.load(Ordering::Acquire),
+            relative: self.state.relative.load(Ordering::Acquire),
+            utf8_clipboard: self.state.utf8_clipboard.load(Ordering::Acquire),
+            ..Batch::default()
+        }
     }
 
     /// Send a batch. After a key, QEMU's server is nudged: it looks for
@@ -654,6 +716,121 @@ mod tests {
     /// An update's rectangle header.
     fn rect(x: u16, y: u16, w: u16, h: u16, encoding: i32) -> Vec<u8> {
         [x, y, w, h].iter().flat_map(|v| v.to_be_bytes()).chain(encoding.to_be_bytes()).collect()
+    }
+
+    /// The clipboard texts a Host is given.
+    struct Clip(std::sync::Mutex<Vec<String>>);
+
+    impl super::Host for Clip {
+        fn resize(&self, _width: u16, _height: u16) {}
+        fn draw(&self, _x: usize, _y: usize, _w: usize, _h: usize, _px: &[u32]) {}
+        fn copy(&self, _sx: usize, _sy: usize, _x: usize, _y: usize, _w: usize, _h: usize) {}
+        fn clipboard(&self, text: String) {
+            self.0.lock().unwrap().push(text);
+        }
+    }
+
+    /// A fake server that logs in by Tight's security type, as TightVNC for
+    /// Windows does, and names `capabilities` after ServerInit (as server
+    /// messages, client messages, encodings). Returns what the client sent
+    /// between SetPixelFormat and SetEncodings; reads those and the first
+    /// update request, so the client's next message is what it sends next.
+    fn tight_server(s: &mut TcpStream, capabilities: [&[[u8; 16]]; 3]) -> Vec<u8> {
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(b"RFB 003.008\n").unwrap();
+        read_n(s, 12);
+        s.write_all(&[1, 16]).unwrap(); // Tight
+        assert_eq!(read_n(s, 1), [16]);
+        // No tunnels, no logon types; then the security result.
+        s.write_all(&[0; 12]).unwrap();
+        read_n(s, 1);
+        let mut init = vec![0, 4, 0, 2, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0];
+        init.extend(1u32.to_be_bytes());
+        init.push(b'w');
+        for list in capabilities {
+            init.extend((list.len() as u16).to_be_bytes());
+        }
+        init.extend([0, 0]);
+        for c in capabilities.concat() {
+            init.extend(c);
+        }
+        s.write_all(&init).unwrap();
+        read_n(s, 20); // SetPixelFormat
+        let mut between = Vec::new();
+        let mut kind = read_n(s, 1)[0];
+        if kind == 0xfc {
+            between = [vec![kind], read_n(s, 3)].concat();
+            kind = read_n(s, 1)[0];
+        }
+        assert_eq!(kind, 2, "SetEncodings");
+        let header = read_n(s, 3);
+        read_n(s, 4 * u16::from_be_bytes([header[1], header[2]]) as usize);
+        assert_eq!(read_n(s, 10)[0], 3, "FramebufferUpdateRequest");
+        between
+    }
+
+    /// TightVNC's clipboard in UTF-8: taken only when the server names all
+    /// three of its messages, then text in any script crosses both ways.
+    #[test]
+    fn tightvnc_clipboard_in_utf8() {
+        let [sends, takes, word] = super::UTF8_CLIPBOARD;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            // Its file transfer's messages too, which aren't ours to mind.
+            let other = *b"\xfc\0\x01\x00TGHTFTLSRQST";
+            assert_eq!(tight_server(&mut s, [&[sends, other], &[takes, word], &[]]), [0xfc, 0, 2, 1]);
+            // Down to the client: Korean, a euro sign, a Windows newline.
+            let text = "\u{d55c}\u{ae00} \u{20ac}\r\n";
+            let mut m = vec![0xfc, 0, 2, 0];
+            m.extend((text.len() as u32).to_be_bytes());
+            m.extend(text.as_bytes());
+            s.write_all(&m).unwrap();
+            // And up: in UTF-8, with bare newlines.
+            let mut wanted = vec![0xfc, 0, 2, 0];
+            let up = "\u{3b1}\u{3b2}\na";
+            wanted.extend((up.len() as u32).to_be_bytes());
+            wanted.extend(up.as_bytes());
+            assert_eq!(read_n(&mut s, wanted.len()), wanted);
+        });
+        let (mut client, sender) = super::client(super::connect("127.0.0.1", port).unwrap());
+        let host = std::sync::Arc::new(Clip(std::sync::Mutex::new(Vec::new())));
+        client.handshake(&super::Settings { depth: 24, ..Default::default() }, &*host).unwrap();
+        let h = host.clone();
+        let reader = std::thread::spawn(move || client.run(&*h));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while host.0.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "no clipboard text");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(host.0.lock().unwrap()[0], "\u{d55c}\u{ae00} \u{20ac}\n");
+        let mut b = sender.batch();
+        b.clipboard("\u{3b1}\u{3b2}\r\na");
+        sender.send(b).unwrap();
+        server.join().unwrap();
+        assert!(reader.join().unwrap().is_err());
+    }
+
+    /// Two of the three names aren't enough: cut text stays Latin-1.
+    #[test]
+    fn tightvnc_without_all_three_is_latin1() {
+        let [sends, takes, _] = super::UTF8_CLIPBOARD;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            assert_eq!(tight_server(&mut s, [&[sends], &[takes], &[]]), []);
+            // ClientCutText: padding, length, Latin-1 ("?" for what isn't).
+            assert_eq!(read_n(&mut s, 11), [6, 0, 0, 0, 0, 0, 0, 3, 0xe9, b'?', b'\n']);
+        });
+        let (mut client, sender) = super::client(super::connect("127.0.0.1", port).unwrap());
+        let host = std::sync::Arc::new(Clip(std::sync::Mutex::new(Vec::new())));
+        client.handshake(&super::Settings { depth: 24, ..Default::default() }, &*host).unwrap();
+        let mut b = sender.batch();
+        b.clipboard("\u{e9}\u{3b1}\n");
+        sender.send(b).unwrap();
+        server.join().unwrap();
     }
 
     /// Updates asked for ahead, sizes, QEMU's nudges, fences and continuous
