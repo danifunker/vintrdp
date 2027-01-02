@@ -255,7 +255,48 @@ pub(crate) fn run(shared: &Arc<Shared>, rx: Receiver<LoopMsg>) -> Outcome {
 }
 
 /// Wait for frames and wakes until the connection ends.
+/// What `-v` reports every five seconds: how fast the server's frames come,
+/// how busy decoding them keeps this side, and how long they wait for it
+/// (frames queue up when decoding falls behind, and the screen lags by that).
+struct Stats {
+    since: Instant,
+    frames: u32,
+    bytes: u64,
+    busy: Duration,
+    waited: Duration,
+    longest_wait: Duration,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Stats { since: Instant::now(), frames: 0, bytes: 0, busy: Duration::ZERO, waited: Duration::ZERO, longest_wait: Duration::ZERO }
+    }
+
+    fn frame(&mut self, len: usize, wait: Duration, took: Duration) {
+        self.frames += 1;
+        self.bytes += len as u64;
+        self.busy += took;
+        self.waited += wait;
+        self.longest_wait = self.longest_wait.max(wait);
+        let secs = self.since.elapsed().as_secs_f64();
+        if secs < 5.0 {
+            return;
+        }
+        let n = self.frames.max(1) as f64;
+        eprintln!(
+            "vintrdp: RDP: {:.0} frames/s, {:.0} KB/s, decoding {:.0}% of the time; frames waited {:.0} ms on average, {:.0} ms at most",
+            self.frames as f64 / secs,
+            self.bytes as f64 / 1024.0 / secs,
+            self.busy.as_secs_f64() / secs * 100.0,
+            self.waited.as_secs_f64() * 1000.0 / n,
+            self.longest_wait.as_secs_f64() * 1000.0,
+        );
+        *self = Stats::new();
+    }
+}
+
 fn session_loop(conn: &mut Conn, shared: &Shared, rx: &Receiver<LoopMsg>) -> End {
+    let mut stats = shared.config.verbose.then(Stats::new);
     loop {
         if shared.quit_requested() {
             return End::UserQuit;
@@ -265,12 +306,19 @@ fn session_loop(conn: &mut Conn, shared: &Shared, rx: &Receiver<LoopMsg>) -> End
         }
         let timeout = conn.deadline().map(|d| d.saturating_duration_since(Instant::now())).unwrap_or(Duration::from_secs(60));
         match rx.recv_timeout(timeout) {
-            Ok(LoopMsg::Frame { conn: id, data }) if id == conn.id => match conn.handle_frame(&data) {
-                Ok(Some(end)) => return end,
-                Ok(None) => {}
-                Err(Error::Io(_)) => return conn.closed(true),
-                Err(e) => return End::Error(format!("Protocol error: {e}")),
-            },
+            Ok(LoopMsg::Frame { conn: id, data, at }) if id == conn.id => {
+                let start = Instant::now();
+                let handled = conn.handle_frame(&data);
+                if let Some(s) = &mut stats {
+                    s.frame(data.len(), start - at, start.elapsed());
+                }
+                match handled {
+                    Ok(Some(end)) => return end,
+                    Ok(None) => {}
+                    Err(Error::Io(_)) => return conn.closed(true),
+                    Err(e) => return End::Error(format!("Protocol error: {e}")),
+                }
+            }
             Ok(LoopMsg::Closed { conn: id, error }) if id == conn.id => {
                 return conn.closed(error.kind() != std::io::ErrorKind::UnexpectedEof);
             }

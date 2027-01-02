@@ -582,7 +582,11 @@ These environment variables make vintrdp log what it's doing:
 | `VINTRDP_TRACE_PRINT=1` | print jobs |
 | `VINTRDP_DUMP=FILE.ppm` | saves the screen after every update |
 
-`vintrdp -v` turns on rdesktop's own detailed logging.
+`vintrdp -v` turns on detailed logging. Every five seconds it also reports
+how the session is keeping up: for RDP, the server's frames a second, the
+bandwidth, how busy decoding is and how long frames wait for it (the screen
+lags by that); for VNC, updates a second and the wait for each; and on
+Windows how often and how fast the window is drawn.
 
 ## Known limitations
 

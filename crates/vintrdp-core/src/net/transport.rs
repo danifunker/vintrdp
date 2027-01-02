@@ -91,7 +91,7 @@ impl FrameReader {
             loop {
                 match self.read_frame() {
                     Ok(data) => {
-                        if tx.send(LoopMsg::Frame { conn, data }).is_err() {
+                        if tx.send(LoopMsg::Frame { conn, data, at: std::time::Instant::now() }).is_err() {
                             return;
                         }
                     }

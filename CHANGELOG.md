@@ -4,6 +4,20 @@ What's new in each release of vintrdp. Every push to `main` publishes a build
 as the latest release (`1.0.<run>`); its page on GitHub also lists the commits
 since the one before. Releases before 1.0.34 are described only there.
 
+## Unreleased
+
+- Windows: the window is drawn from a copy of the screen, so the session
+  goes on taking the server's updates while it draws. Drawing used to hold
+  the screen while it scaled, and the updates waited in the network's
+  buffers: the lag grew to seconds when drawing was slow (scaled up, above
+  all with Smooth scaling). Each paint now shows the newest screen.
+- Smooth scaling spreads its work over the computer's cores.
+- `-v` reports for RDP too: the server's frames a second, bandwidth, how busy
+  decoding is and how long frames wait for it; and on Windows how often and
+  how fast the window is drawn.
+- Windows: the icon has 20, 24 and 40 pixel images, and the title bar takes
+  the one for the window's DPI, rather than a scaled 16 or 32.
+
 ## 1.0.38 (1 January 2027)
 
 - **Smooth scaling** (off by default): scaled up, the session blends between

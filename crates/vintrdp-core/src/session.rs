@@ -139,8 +139,9 @@ pub(crate) struct Shared {
 pub(crate) enum LoopMsg {
     /// Input or clipboard changes are waiting in [`Shared`].
     Wake,
-    /// A whole frame (TPKT or fast-path) from connection number `conn`.
-    Frame { conn: u32, data: Vec<u8> },
+    /// A whole frame (TPKT or fast-path) from connection number `conn`,
+    /// read off the network `at` (for `-v`'s wait in the queue).
+    Frame { conn: u32, data: Vec<u8>, at: std::time::Instant },
     /// Connection `conn` closed or failed.
     Closed { conn: u32, error: std::io::Error },
 }

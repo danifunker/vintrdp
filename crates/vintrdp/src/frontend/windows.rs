@@ -448,8 +448,18 @@ unsafe fn pointer_over_session(hwnd: HWND) -> bool {
 /// The application icon for a window's title bar and Alt+Tab, at the sizes
 /// the system asks for (the class icon alone can leave the title bar bare).
 unsafe fn set_icons(hwnd: HWND) {
+    // The size for the window's own DPI (Windows 10 1607 on), so the icon's
+    // image of that size is used rather than another one scaled: icon.ico
+    // has 16, 20, 24, 32, 40 and 48 for 100% to 300%.
+    type ForDpi = unsafe extern "system" fn(SYSTEM_METRICS_INDEX, u32) -> i32;
+    let for_dpi = win32::proc::<ForDpi>("user32.dll", "GetSystemMetricsForDpi");
+    let dpi = dpi_of(hwnd) as u32;
+    let metric = |m: SYSTEM_METRICS_INDEX| match for_dpi {
+        Some(get) => get(m, dpi),
+        None => GetSystemMetrics(m),
+    };
     for (which, w, h) in [(ICON_SMALL, SM_CXSMICON, SM_CYSMICON), (ICON_BIG, SM_CXICON, SM_CYICON)] {
-        if let Ok(icon) = LoadImageW(Some(instance()), PCWSTR(1 as *const u16), IMAGE_ICON, GetSystemMetrics(w), GetSystemMetrics(h), LR_DEFAULTCOLOR) {
+        if let Ok(icon) = LoadImageW(Some(instance()), PCWSTR(1 as *const u16), IMAGE_ICON, metric(w), metric(h), LR_DEFAULTCOLOR) {
             send(hwnd, WM_SETICON, which as usize, icon.0 as isize);
         }
     }
@@ -689,6 +699,7 @@ unsafe fn start_session(mut config: Config, saved_id: Option<String>) {
     set_icons(hwnd);
     SCALE_TO_WINDOW.store(config.scale, Ordering::Relaxed);
     SMOOTH.store(config.smooth, Ordering::Relaxed);
+    VERBOSE.store(config.verbose, Ordering::Relaxed);
     let menu = GetSystemMenu(hwnd, false);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, FULLSCREEN_COMMAND, w!("&Full screen\tCtrl+Alt+Break"));
@@ -1108,6 +1119,9 @@ unsafe fn session_scrolled(hwnd: HWND, bar: SCROLLBAR_CONSTANTS, wparam: WPARAM)
 thread_local! {
     /// The session scaled up smoothly, kept between paints.
     static SMOOTHED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    /// The framebuffer as the last paint copied it (see `paint_session`).
+    static FRAME: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static PAINTS: RefCell<Paints> = RefCell::new(Paints { since: Instant::now(), count: 0, busy: Duration::ZERO, slowest: Duration::ZERO });
 }
 
 unsafe fn paint_session(hwnd: HWND) {
@@ -1116,8 +1130,25 @@ unsafe fn paint_session(hwnd: HWND) {
     let client = session_area(hwnd);
     let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
     let (scroll, fit) = (session_scroll(), session_fit());
-    let drawn = current_session().and_then(|session| {
+    let started = Instant::now();
+    // Only the copy holds the framebuffer's lock: the session goes on taking
+    // the server's updates while GDI scales and draws, rather than waiting,
+    // which left them to pile up in the network's buffers (seconds of lag
+    // when drawing is slow). Each paint shows the newest screen; those that
+    // came and went meanwhile are never drawn.
+    let copied = current_session().and_then(|session| {
         session.with_framebuffer(|w, h, px| {
+            FRAME.with(|f| {
+                let mut f = f.borrow_mut();
+                f.clear();
+                f.extend_from_slice(px);
+            });
+            (w, h)
+        })
+    });
+    let drawn = copied.map(|(w, h)| {
+        FRAME.with(|frame| {
+            let px = &frame.borrow()[..];
             let dest = place(&client, w, h, scroll, fit);
             // Letterbox bars, around the part of `dest` in the client area.
             let shown = RECT {
@@ -1177,7 +1208,42 @@ unsafe fn paint_session(hwnd: HWND) {
         FillRect(hdc, &client, black);
     }
     let _ = EndPaint(hwnd, &ps);
+    if drawn.is_some() {
+        PAINTS.with(|p| p.borrow_mut().paint(started.elapsed()));
+    }
 }
+
+/// With `-v`: how fast the window is drawn, every five seconds, beside the
+/// session's own figures (updates from the server).
+struct Paints {
+    since: Instant,
+    count: u32,
+    busy: Duration,
+    slowest: Duration,
+}
+
+impl Paints {
+    fn paint(&mut self, took: Duration) {
+        (self.count, self.busy, self.slowest) = (self.count + 1, self.busy + took, self.slowest.max(took));
+        let secs = self.since.elapsed().as_secs_f64();
+        if secs < 5.0 {
+            return;
+        }
+        if VERBOSE.load(Ordering::Relaxed) {
+            let average = self.busy.as_secs_f64() * 1000.0 / self.count.max(1) as f64;
+            eprintln!(
+                "vintrdp: window: {:.1} paints/s, {average:.1} ms each, slowest {:.0} ms ({:.0}% of the time drawing)",
+                self.count as f64 / secs,
+                self.slowest.as_secs_f64() * 1000.0,
+                self.busy.as_secs_f64() / secs * 100.0
+            );
+        }
+        *self = Paints { since: Instant::now(), count: 0, busy: Duration::ZERO, slowest: Duration::ZERO };
+    }
+}
+
+/// `-v`, for the window's figures (see `Paints`).
+static VERBOSE: AtomicBool = AtomicBool::new(false);
 
 /// A client-area position in session pixels.
 unsafe fn to_session(hwnd: HWND, x: i32, y: i32) -> Option<(u16, u16)> {
@@ -1350,6 +1416,14 @@ unsafe extern "system" fn session_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             status::layout(hwnd);
             update_session_scroll(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        // On a screen of another DPI: the window takes the size Windows
+        // suggests, and the icon of that DPI.
+        WM_DPICHANGED => {
+            let r = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            set_icons(hwnd);
+            return LRESULT(0);
         }
         WM_HSCROLL | WM_VSCROLL => {
             session_scrolled(hwnd, if msg == WM_HSCROLL { SB_HORZ } else { SB_VERT }, wparam);

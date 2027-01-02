@@ -82,6 +82,12 @@ pub fn send_ctrl_alt_del(session: &vintrdp_core::Session) {
 /// Red and blue are blended together in one u32, green on its own.
 #[allow(dead_code)] // Windows only: macOS and GTK have their own
 pub fn smooth_scale(src: &[u32], sw: usize, sh: usize, dw: usize, dh: usize, out: &mut Vec<u32>) {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    smooth_scale_on(src, sw, sh, dw, dh, out, cores);
+}
+
+/// [`smooth_scale`] on up to `cores` threads, a band of rows each.
+fn smooth_scale_on(src: &[u32], sw: usize, sh: usize, dw: usize, dh: usize, out: &mut Vec<u32>, cores: usize) {
     out.clear();
     out.resize(dw * dh, 0);
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh {
@@ -101,18 +107,31 @@ pub fn smooth_scale(src: &[u32], sw: usize, sh: usize, dw: usize, dh: usize, out
         let g = (g + (((b & 0xff00).wrapping_sub(g)).wrapping_mul(t) >> 8)) & 0xff00;
         rb | g
     };
-    for y in 0..dh {
-        let (sy, ty) = sample(y, dh, sh);
-        let top = &src[sy * sw..][..sw];
-        let bottom = &src[(sy + (ty > 0) as usize) * sw..][..sw];
-        let row = &mut out[y * dw..][..dw];
-        for (o, &(sx, tx)) in row.iter_mut().zip(&columns) {
-            let next = sx + (tx > 0) as usize;
-            let upper = blend(top[sx], top[next], tx);
-            let lower = blend(bottom[sx], bottom[next], tx);
-            *o = blend(upper, lower, ty);
+    let rows = |first: usize, out: &mut [u32]| {
+        for (i, row) in out.chunks_exact_mut(dw).enumerate() {
+            let (sy, ty) = sample(first + i, dh, sh);
+            let top = &src[sy * sw..][..sw];
+            let bottom = &src[(sy + (ty > 0) as usize) * sw..][..sw];
+            for (o, &(sx, tx)) in row.iter_mut().zip(&columns) {
+                let next = sx + (tx > 0) as usize;
+                let upper = blend(top[sx], top[next], tx);
+                let lower = blend(bottom[sx], bottom[next], tx);
+                *o = blend(upper, lower, ty);
+            }
         }
+    };
+    // A band of rows for each core: a full screen is a few million pixels.
+    if cores < 2 || dw * dh < 256 * 1024 {
+        rows(0, out);
+        return;
     }
+    let band = dh.div_ceil(cores);
+    std::thread::scope(|scope| {
+        for (i, chunk) in out.chunks_mut(band * dw).enumerate() {
+            let rows = &rows;
+            scope.spawn(move || rows(i * band, chunk));
+        }
+    });
 }
 
 #[cfg(test)]
@@ -135,6 +154,13 @@ mod tests {
         // Each channel on its own: red doesn't bleed into green.
         smooth_scale(&[0xff0000, 0x0000ff], 2, 1, 3, 1, &mut out);
         assert_eq!(out[1] >> 8 & 0xff, 0);
+        // A big one in bands on four threads is the same as on one.
+        let src: Vec<u32> = (0..64u32 * 48).map(|i| i.wrapping_mul(2654435761) & 0xffffff).collect();
+        let mut one = Vec::new();
+        super::smooth_scale_on(&src, 64, 48, 1280, 960, &mut one, 1);
+        super::smooth_scale_on(&src, 64, 48, 1280, 960, &mut out, 4);
+        assert_eq!(out, one);
+        assert_eq!(out[0], src[0]);
         // One colour stays that colour everywhere.
         smooth_scale(&[0x123456; 4], 2, 2, 5, 7, &mut out);
         assert!(out.iter().all(|&p| p == 0x123456));
