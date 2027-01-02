@@ -83,6 +83,9 @@ pub struct Config {
     /// black bars where the window's shape differs; off shows it pixel for
     /// pixel. On by default.
     pub scale: bool,
+    /// Scale up smoothly (bilinear), not pixel by pixel (`-S smooth`): softer,
+    /// and on Windows done by vintrdp itself, which costs some speed.
+    pub smooth: bool,
     /// The window's size and place (`-G WxH[+X+Y]`), where the front end can
     /// place it; None fits it to the session.
     pub window: Option<WindowGeometry>,
@@ -194,6 +197,7 @@ impl Default for Config {
             height: 768,
             fullscreen: false,
             scale: true,
+            smooth: false,
             window: None,
             depth: 16,
             version: RdpVersion::Auto,
@@ -247,7 +251,8 @@ Usage: vintrdp [options] server[:port] | rdp://server[:port]
   -c DIR         working directory    -n NAME     client host name
   -g WxH         session size         -a DEPTH    colour depth (8/15/16/24/32)
   -f             full screen (Windows; Ctrl+Alt+Break switches)
-  -S on|off      scale the session to the window (default on)
+  -S on|off|smooth    scale the session to the window (default on);
+                      smooth: scaled up smoothly, not pixel by pixel
   -G WxH[+X+Y]   window size and place; -X, -Y count from the right, bottom
   -4 / -5        force RDP 4 / RDP 5 (default: RDP 5, falling back to RDP 4)
   -k LAYOUT      keyboard layout id, e.g. 0x409
@@ -270,6 +275,14 @@ Usage: vintrdp [options] server[:port] | rdp://server[:port]
   --control [--listen SOCKET] [options] server
                                       a session with no window, driven by text
                                       commands (--send SOCKET COMMAND...)
+
+Keys in a session (on a Mac, Ctrl+Option for Ctrl+Alt):
+  Ctrl+Alt+End        send Ctrl+Alt+Del, which this computer keeps for itself
+  Ctrl+Alt+Home       key combinations (Alt+Tab, the Windows key, Alt+Esc,
+                      Ctrl+Esc, Alt+Space, Alt+F4) to the remote too in a
+                      window, or back to this computer; in full screen they
+                      always go to the remote
+  Ctrl+Alt+Break      full screen on or off (Windows; on a Mac, Ctrl+Cmd+F)
 ";
 
 impl Config {
@@ -315,10 +328,11 @@ impl Config {
                 'n' => c.hostname = Some(value),
                 'g' => (c.width, c.height) = parse_geometry(&value)?,
                 'S' => {
-                    c.scale = match value.to_ascii_lowercase().as_str() {
-                        "on" | "yes" | "1" => true,
-                        "off" | "no" | "0" => false,
-                        _ => return Err(format!("-S takes on or off, not {value}")),
+                    (c.scale, c.smooth) = match value.to_ascii_lowercase().as_str() {
+                        "on" | "yes" | "1" => (true, false),
+                        "smooth" => (true, true),
+                        "off" | "no" | "0" => (false, false),
+                        _ => return Err(format!("-S takes on, off or smooth, not {value}")),
                     }
                 }
                 'G' => c.window = Some(WindowGeometry::parse(&value)?),
@@ -911,6 +925,9 @@ mod tests {
         assert!(!Config::from_args(["-S", "off", "h"]).unwrap().scale);
         assert!(Config::from_args(["-Son", "h"]).unwrap().scale);
         assert!(Config::from_args(["-S", "maybe", "h"]).is_err());
+        let smooth = Config::from_args(["-S", "smooth", "h"]).unwrap();
+        assert!(smooth.scale && smooth.smooth);
+        assert!(!Config::from_args(["h"]).unwrap().smooth);
         let g = |s: &str| WindowGeometry::parse(s);
         assert_eq!(g("800x600").unwrap(), WindowGeometry { width: 800, height: 600, x: None, y: None });
         assert_eq!(g("800x600+10+20").unwrap().x, Some(Offset::Start(10)));

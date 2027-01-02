@@ -204,23 +204,33 @@ printers, ports and sound) under Terminal Services Configuration → Connections
 - On a Mac, Command acts as Ctrl, so ⌘C and ⌘V copy and paste on the server.
   Pressed and let go on its own, Command is the Windows key: it opens the
   Start menu.
-- **Key combinations** your own computer keeps for itself (Alt+Tab, the
-  Windows key and its combinations, Alt+Esc, Ctrl+Esc; on a Mac ⌘Tab, ⌘Space
-  and Ctrl+arrows) go to the server in full screen. **Send key combinations
-  to remote** sends them in a window too: tick it in the status bar or the
-  window's menu (on a Mac, **Session**), or press **Ctrl+Alt+Home** (⌃⌥Home).
-  While it's on, the window's title says so. On a Mac, vintrdp needs to be
-  allowed under Privacy & Security ▸ Accessibility for this, and macOS asks
-  the first time; on Linux the desktop may ask too.
+- **Key combinations** your own computer keeps for itself go to the server in
+  full screen, and stay on your computer in a window. On Windows those are
+  Alt+Tab (and Shift+Alt+Tab), the Windows key and its combinations, Alt+Esc,
+  Ctrl+Esc, Alt+Space (the window's menu) and Alt+F4 (close the window); on a
+  Mac ⌘Tab, ⌘Space, ⌘⇧3/4/5 and Ctrl+arrows; on Linux whatever the desktop
+  takes. **Send key combinations to remote** sends them in a window too: tick
+  it in the status bar or the window's menu (on a Mac, **Session**), or press
+  **Ctrl+Alt+Home** (⌃⌥Home). While it's on, the window's title says so, and
+  no key at all reaches your own computer while the session's window is in
+  front (so Shift+Alt doesn't switch its keyboard language either). On a
+  Mac, vintrdp needs to be allowed under Privacy & Security ▸ Accessibility
+  for this, and macOS asks the first time; on Linux the desktop may ask too.
+  Other keys, Alt+letter and Ctrl+letter among them, always go to the server.
 - **Ctrl+Alt+Del** can't be caught by any program, so **Ctrl+Alt+End**
   (⌃⌥End) sends it, as in Microsoft's client, and so do the status bar's and
-  the menu's **Send Ctrl+Alt+Del**.
+  the menu's **Send Ctrl+Alt+Del**. `vintrdp -h` lists these keys too.
 
 ### The session window
 
 - In a window, a status bar under the session has **Send Ctrl+Alt+Del**,
-  **Send key combinations to remote**, **Scale to window** and **Full
-  screen**. It goes away in full screen.
+  **Send key combinations to remote**, **Scale to window**, **Smooth** and
+  **Full screen**. It goes away in full screen.
+- Scaled up, the session is drawn pixel by pixel: sharp at twice the size,
+  blocky in between. **Smooth scaling** (in the connection's settings, the
+  window's menu and the status bar, or `-S smooth`) blends between pixels
+  instead, which is softer. On Windows vintrdp does that itself, so it costs
+  some speed on a slow computer; scaled down, the session is always smoothed.
 - The remote desktop is scaled to fit the window, keeping its shape, with
   black bars where the window's shape differs. Untick **Scale to window** in
   the connection's settings, or start with `-S off`, to see it pixel for pixel
@@ -230,7 +240,8 @@ printers, ports and sound) under Terminal Services Configuration → Connections
   window too small for the session shows all of it, smaller. A VNC server picks its own screen size,
   so the size you ask for applies to RDP only.
 - The window starts the size of the session, made smaller in the same shape
-  when the screen can't hold it. `-G WxH` gives it a size of its own, and
+  when the screen can't hold it. `-G WxH` gives the session a size of its
+  own (the status bar goes under it), and
   `-G WxH+X+Y` a place too, as X programs' `-geometry` has it: `-X` and `-Y`
   count from the screen's right and bottom edges. GTK can't place a window, so
   there `-G` sets the size only.

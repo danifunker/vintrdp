@@ -104,6 +104,8 @@ struct Ui {
     connecting: RefCell<Option<String>>,
     /// Scale the session to the window (`-S`, "Scale to window"); else 1:1.
     scale: Cell<bool>,
+    /// "Smooth scaling": scaled up with a filter, not pixel by pixel.
+    smooth: Cell<bool>,
     /// "Send key combinations to remote": the desktop's shortcuts (Alt+Tab,
     /// Super...) go to the server in a window too; in full screen they always do.
     combos: Cell<bool>,
@@ -217,6 +219,7 @@ fn status_bar(ui: &Rc<Ui>) -> gtk::Box {
     let cad = gtk::Button::builder().label(crate::frontend::SEND_CAD_LABEL).focus_on_click(false).build();
     let combos = gtk::CheckButton::builder().label(crate::frontend::SEND_COMBOS_LABEL).focus_on_click(false).build();
     let scale = gtk::CheckButton::builder().label("Scale to window").active(ui.scale.get()).focus_on_click(false).build();
+    let smooth = gtk::CheckButton::builder().label("Smooth").active(ui.smooth.get()).focus_on_click(false).build();
     let full = gtk::Button::builder().label("Full screen").focus_on_click(false).build();
     let u = ui.clone();
     cad.connect_clicked(move |_| {
@@ -239,11 +242,17 @@ fn status_bar(ui: &Rc<Ui>) -> gtk::Box {
         u.area.grab_focus();
     });
     let u = ui.clone();
+    smooth.connect_toggled(move |b| {
+        u.smooth.set(b.is_active());
+        u.area.queue_draw();
+        u.area.grab_focus();
+    });
+    let u = ui.clone();
     full.connect_clicked(move |_| {
         u.window.fullscreen();
         u.area.grab_focus();
     });
-    for w in [cad.upcast_ref::<gtk::Widget>(), combos.upcast_ref(), scale.upcast_ref(), full.upcast_ref()] {
+    for w in [cad.upcast_ref::<gtk::Widget>(), combos.upcast_ref(), scale.upcast_ref(), smooth.upcast_ref(), full.upcast_ref()] {
         bar.append(w);
     }
     let _ = ui.combos_box.set(combos);
@@ -486,7 +495,8 @@ fn draw(ui: &Ui, cr: &cairo::Context, width: i32, height: i32) {
     cr.translate(x, y);
     cr.scale(scale, scale);
     let _ = cr.set_source_surface(surface, 0.0, 0.0);
-    cr.source().set_filter(if scale >= 1.0 { cairo::Filter::Nearest } else { cairo::Filter::Good });
+    // Scaled up: pixel by pixel, or smoothly if asked. Down: always smoothly.
+    cr.source().set_filter(if scale >= 1.0 && !ui.smooth.get() { cairo::Filter::Nearest } else { cairo::Filter::Good });
     let _ = cr.paint();
     let _ = cr.restore();
 }
@@ -813,7 +823,8 @@ fn start_session(config: Config, saved_id: Option<String>) {
     if let Some(g) = config.window {
         area.set_content_width(1);
         area.set_content_height(1);
-        window.set_default_size(g.width as i32, g.height as i32);
+        // The size is the session's: the status bar goes under it.
+        window.set_default_size(g.width as i32, g.height as i32 + STATUS_H);
     }
     let ui = Rc::new(Ui {
         window: window.clone(),
@@ -826,6 +837,7 @@ fn start_session(config: Config, saved_id: Option<String>) {
         last_thumbnail: Cell::new(None),
         connecting: RefCell::new(None),
         scale: Cell::new(config.scale),
+        smooth: Cell::new(config.smooth),
         combos: Cell::new(false),
         title: RefCell::new(config.window_title()),
         bar: OnceCell::new(),
@@ -902,6 +914,7 @@ struct Fields {
     fallback: gtk::CheckButton,
     encryption: gtk::CheckButton,
     scale: gtk::CheckButton,
+    smooth: gtk::CheckButton,
     /// "None", then the local printers (launch::printer_choices).
     printer: gtk::DropDown,
     printer_choices: RefCell<Vec<String>>,
@@ -940,6 +953,7 @@ impl Fields {
         self.fallback.set_active(form.fallback_rdp4);
         self.encryption.set_active(form.encryption);
         self.scale.set_active(form.scale);
+        self.smooth.set_active(form.smooth);
         self.save_password.set_active(form.save_password);
         self.share.set_text(&form.share);
         self.ports.set_text(&form.ports);
@@ -979,6 +993,7 @@ impl Fields {
             fallback_rdp4: self.fallback.is_active(),
             encryption: self.encryption.is_active(),
             scale: self.scale.is_active(),
+            smooth: self.smooth.is_active(),
             save_password: self.save_password.is_active(),
             picture: if picture == 0 { Picture::Screen } else { Picture::Monitor },
             color: if picture > 0 { picture - 1 } else { self.color.get() },
@@ -1353,6 +1368,7 @@ fn show_manager() {
         fallback: gtk::CheckButton::with_label("RDP 4 fallback"),
         encryption: gtk::CheckButton::with_label("Encryption"),
         scale: gtk::CheckButton::with_label("Scale to window"),
+        smooth: gtk::CheckButton::with_label("Smooth scaling"),
         printer: strings(vec![launch::NO_PRINTER]),
         printer_choices: RefCell::new(vec![launch::NO_PRINTER.to_string()]),
         ports: entry(),
@@ -1397,6 +1413,9 @@ fn show_manager() {
     size_row.append(&fields.size_label);
 
     let grid = gtk::Grid::builder().row_spacing(8).column_spacing(10).build();
+    let scale_row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    scale_row.append(&fields.scale);
+    scale_row.append(&fields.smooth);
     let options_row = gtk::Box::new(gtk::Orientation::Horizontal, 16);
     options_row.append(&fields.clipboard);
     options_row.append(&fields.sound);
@@ -1412,7 +1431,7 @@ fn show_manager() {
         ("Domain", fields.domain.upcast_ref()),
         ("Size", fields.slider.upcast_ref()),
         ("", size_row.upcast_ref()),
-        ("", fields.scale.upcast_ref()),
+        ("", scale_row.upcast_ref()),
         ("Server", fields.server.upcast_ref()),
         ("Display", fields.x11_display.upcast_ref()),
         ("Visual", fields.x11_visual.upcast_ref()),

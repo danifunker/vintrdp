@@ -76,3 +76,67 @@ pub fn send_ctrl_alt_del(session: &vintrdp_core::Session) {
         session.key(key.0, key.1, down);
     }
 }
+
+/// Scale `src` (`sw` by `sh`, 0x00RRGGBB) up to `dw` by `dh` into `out`,
+/// bilinearly: each pixel a blend of the four nearest, in 8-bit fixed point.
+/// Red and blue are blended together in one u32, green on its own.
+#[allow(dead_code)] // Windows only: macOS and GTK have their own
+pub fn smooth_scale(src: &[u32], sw: usize, sh: usize, dw: usize, dh: usize, out: &mut Vec<u32>) {
+    out.clear();
+    out.resize(dw * dh, 0);
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh {
+        return;
+    }
+    // Where each destination column and row samples, pixel centres aligned:
+    // the left/top source pixel and the weight (0..=256) of the next one.
+    let sample = |d: usize, dn: usize, sn: usize| -> (usize, u32) {
+        let pos = ((2 * d + 1) * sn * 256 / (2 * dn)).saturating_sub(128);
+        let i = (pos >> 8).min(sn - 1);
+        (i, if i + 1 < sn { (pos & 0xff) as u32 } else { 0 })
+    };
+    let columns: Vec<(usize, u32)> = (0..dw).map(|x| sample(x, dw, sw)).collect();
+    let blend = |a: u32, b: u32, t: u32| -> u32 {
+        let (rb, g) = (a & 0xff00ff, a & 0xff00);
+        let rb = (rb + (((b & 0xff00ff).wrapping_sub(rb)).wrapping_mul(t) >> 8)) & 0xff00ff;
+        let g = (g + (((b & 0xff00).wrapping_sub(g)).wrapping_mul(t) >> 8)) & 0xff00;
+        rb | g
+    };
+    for y in 0..dh {
+        let (sy, ty) = sample(y, dh, sh);
+        let top = &src[sy * sw..][..sw];
+        let bottom = &src[(sy + (ty > 0) as usize) * sw..][..sw];
+        let row = &mut out[y * dw..][..dw];
+        for (o, &(sx, tx)) in row.iter_mut().zip(&columns) {
+            let next = sx + (tx > 0) as usize;
+            let upper = blend(top[sx], top[next], tx);
+            let lower = blend(bottom[sx], bottom[next], tx);
+            *o = blend(upper, lower, ty);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::smooth_scale;
+
+    #[test]
+    fn smooth_scale_blends_between_pixels() {
+        // Black and white side by side, doubled: the ends stay, the middle blends.
+        let mut out = Vec::new();
+        smooth_scale(&[0x000000, 0xffffff], 2, 1, 4, 1, &mut out);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0], 0x000000);
+        assert_eq!(out[3], 0xffffff);
+        let grey = |p: u32| (p >> 16 & 0xff, p >> 8 & 0xff, p & 0xff);
+        let (r, g, b) = grey(out[1]);
+        assert!(r == g && g == b && (32..=96).contains(&r), "{:06x}", out[1]);
+        let (r, ..) = grey(out[2]);
+        assert!((160..=224).contains(&r), "{:06x}", out[2]);
+        // Each channel on its own: red doesn't bleed into green.
+        smooth_scale(&[0xff0000, 0x0000ff], 2, 1, 3, 1, &mut out);
+        assert_eq!(out[1] >> 8 & 0xff, 0);
+        // One colour stays that colour everywhere.
+        smooth_scale(&[0x123456; 4], 2, 2, 5, 7, &mut out);
+        assert!(out.iter().all(|&p| p == 0x123456));
+    }
+}

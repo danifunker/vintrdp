@@ -309,6 +309,8 @@ pub struct Form {
     pub encryption: bool,
     /// Scale the session to the window; see [`Config::scale`].
     pub scale: bool,
+    /// Scale up smoothly; see [`Config::smooth`].
+    pub smooth: bool,
     /// A local folder to show the server as `\\\\tsclient\\Shared`; empty for none.
     pub share: String,
     /// A local printer to offer the server; empty for none.
@@ -348,6 +350,7 @@ impl Default for Form {
             fallback_rdp4: true,
             encryption: true,
             scale: true,
+            smooth: false,
             share: String::new(),
             printer: String::new(),
             ports: String::new(),
@@ -543,6 +546,7 @@ impl Form {
             fallback_rdp4: self.fallback_rdp4,
             encryption: self.encryption,
             scale: self.scale,
+            smooth: self.smooth,
             version: self.server.version(),
             disks,
             printers,
@@ -594,6 +598,8 @@ pub struct Saved {
     #[serde(default = "enabled")]
     pub scale: bool,
     #[serde(default)]
+    pub smooth: bool,
+    #[serde(default)]
     pub printer: String,
     #[serde(default)]
     pub ports: String,
@@ -638,6 +644,7 @@ impl Saved {
             fallback_rdp4: true,
             encryption: true,
             scale: true,
+            smooth: false,
             printer: String::new(),
             ports: String::new(),
             x11_display: String::new(),
@@ -689,6 +696,7 @@ impl Saved {
             fallback_rdp4: self.fallback_rdp4,
             encryption: self.encryption,
             scale: self.scale,
+            smooth: self.smooth,
             printer: self.printer.clone(),
             ports: self.ports.clone(),
             x11_display: self.x11_display.clone(),
@@ -710,6 +718,7 @@ impl Saved {
             fallback_rdp4: form.fallback_rdp4,
             encryption: form.encryption,
             scale: form.scale,
+            smooth: form.smooth,
             printer: form.printer.trim().to_string(),
             ports: form.ports.trim().to_string(),
             x11_display: form.x11_display.trim().to_string(),

@@ -4,6 +4,25 @@ What's new in each release of vintrdp. Every push to `main` publishes a build
 as the latest release (`1.0.<run>`); its page on GitHub also lists the commits
 since the one before. Releases before 1.0.34 are described only there.
 
+## Unreleased
+
+- **Smooth scaling** (off by default): scaled up, the session blends between
+  pixels instead of repeating them. In the connection's settings, the window's
+  menu (on a Mac, **Session**), the status bar, and `-S smooth`. On Windows
+  vintrdp scales it itself (bilinear), which GDI can't.
+- Windows: while key combinations go to the remote, every key does, so
+  Shift+Alt+Tab no longer also switches this computer's keyboard language.
+- Windows: while they stay here, Alt+Space opens vintrdp's window menu and
+  Alt+F4 closes its window, as in any window; they used to go to the remote.
+- VNC and other servers that set their own size: the window behind full
+  screen and a `-G` window now leave room for the status bar, so they show
+  the session without black bars at the sides. `-G WxH` is the session's
+  size everywhere, with the status bar under it.
+- Windows: the title bar's icon shows after starting in full screen and
+  leaving it.
+- `vintrdp -h` lists the session's keys: Ctrl+Alt+End, Ctrl+Alt+Home,
+  Ctrl+Alt+Break.
+
 ## 1.0.37 (1 January 2027)
 
 ### The session window

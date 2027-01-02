@@ -1,6 +1,6 @@
 //! The status bar under the session in a window (not in full screen): Send
-//! Ctrl+Alt+Del, Send key combinations to remote, Scale to window and Full
-//! screen. The macOS and GTK front ends have the same.
+//! Ctrl+Alt+Del, Send key combinations to remote, Scale to window, Smooth
+//! and Full screen. The macOS and GTK front ends have the same.
 
 use super::*;
 
@@ -10,11 +10,13 @@ const ID_CAD: u16 = 1;
 const ID_COMBOS: u16 = 2;
 const ID_SCALE: u16 = 3;
 const ID_FULLSCREEN: u16 = 4;
+const ID_SMOOTH: u16 = 5;
 
 struct Bar {
     hwnd: HWND,
     combos: HWND,
     scale: HWND,
+    smooth: HWND,
     buttons: Vec<(HWND, i32, i32)>,
     font: HFONT,
 }
@@ -70,17 +72,25 @@ pub(super) unsafe fn create(parent: HWND) {
     control(crate::frontend::SEND_CAD_LABEL, push, ID_CAD, 120);
     let combos = control(crate::frontend::SEND_COMBOS_LABEL, check, ID_COMBOS, 210);
     let scale = control("Scale to window", check, ID_SCALE, 112);
+    let smooth = control("Smooth", check, ID_SMOOTH, 70);
     control("Full screen", push, ID_FULLSCREEN, 86);
     theme::controls(hwnd);
-    BAR.with(|b| *b.borrow_mut() = Some(Bar { hwnd, combos, scale, buttons, font }));
+    BAR.with(|b| *b.borrow_mut() = Some(Bar { hwnd, combos, scale, smooth, buttons, font }));
     sync();
     layout(parent);
 }
 
-/// Its height now in `parent` (the session window), 0 when hidden.
+/// Its height now in `parent` (the session window), 0 when hidden (in
+/// full screen). Its own style, not IsWindowVisible: that says no while the
+/// session window itself isn't showing yet.
 pub(super) unsafe fn height(parent: HWND) -> i32 {
-    let shown = BAR.with(|b| b.borrow().as_ref().is_some_and(|b| IsWindowVisible(b.hwnd).as_bool()));
-    if shown { H * dpi_of(parent) / 96 } else { 0 }
+    let shown = BAR.with(|b| b.borrow().as_ref().is_some_and(|b| WINDOW_STYLE(GetWindowLongPtrW(b.hwnd, GWL_STYLE) as u32).contains(WS_VISIBLE)));
+    if shown { room(parent) } else { 0 }
+}
+
+/// Its height in a window, shown or not: what a window leaves for it.
+pub(super) unsafe fn room(parent: HWND) -> i32 {
+    if BAR.with(|b| b.borrow().is_some()) { H * dpi_of(parent) / 96 } else { 0 }
 }
 
 /// Along the bottom of the session window's client area.
@@ -107,11 +117,12 @@ pub(super) unsafe fn show(parent: HWND, on: bool) {
 
 /// The checkboxes follow the settings (changed from the menu or a shortcut).
 pub(super) fn sync() {
-    let Some((combos, scale)) = BAR.with(|b| b.borrow().as_ref().map(|b| (b.combos, b.scale))) else { return };
+    let Some((combos, scale, smooth)) = BAR.with(|b| b.borrow().as_ref().map(|b| (b.combos, b.scale, b.smooth))) else { return };
     // SAFETY: our own controls.
     unsafe {
         send(combos, BM_SETCHECK, combos::on() as usize, 0);
         send(scale, BM_SETCHECK, SCALE_TO_WINDOW.load(Ordering::Relaxed) as usize, 0);
+        send(smooth, BM_SETCHECK, SMOOTH.load(Ordering::Relaxed) as usize, 0);
     }
 }
 
@@ -123,6 +134,7 @@ unsafe extern "system" fn status_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 ID_CAD => send_ctrl_alt_del(),
                 ID_COMBOS => toggle_combos(session),
                 ID_SCALE => toggle_scale(session),
+                ID_SMOOTH => toggle_smooth(session),
                 ID_FULLSCREEN => set_fullscreen(session, true),
                 _ => {}
             }

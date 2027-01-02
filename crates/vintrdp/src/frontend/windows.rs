@@ -31,8 +31,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_CANCEL, VK_CAPITAL, VK_CONTROL, VK_END, VK_ESCAPE, VK_HOME, VK_LWIN, VK_MENU, VK_NUMLOCK,
-    VK_PAUSE, VK_RWIN, VK_SCROLL, VK_SPACE, VK_TAB,
+    EnableWindow, GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_CANCEL, VK_CAPITAL, VK_CONTROL, VK_END, VK_F4, VK_HOME, VK_MENU, VK_NUMLOCK, VK_PAUSE,
+    VK_SCROLL, VK_SPACE,
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, GPFIDL_DEFAULT, GPFIDL_FLAGS, HDROP, SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW};
@@ -590,11 +590,22 @@ unsafe fn get_clipboard(hwnd: HWND) -> Option<String> {
 /// "Scale to window" the window is then made smaller in the session's shape, so it shows
 /// without black bars; without, it's shown at 1:1 with scroll bars (see `place`). `-G`
 /// sizes and places the window instead, once.
+///
+/// In full screen the window behind it is sized instead, for leaving full
+/// screen: the session's size may only be known then (a VNC server's).
 unsafe fn size_session_window(hwnd: HWND, width: i32, height: i32) {
-    if is_fullscreen() || with_session(|ui| ui.placed) == Some(true) {
+    if with_session(|ui| ui.placed) == Some(true) {
         update_session_scroll(hwnd);
         return;
     }
+    let fullscreen = is_fullscreen();
+    let put = |x: i32, y: i32, w: i32, h: i32| {
+        if fullscreen {
+            with_session(|ui| ui.restore = Some(RECT { left: x, top: y, right: x + w, bottom: y + h }));
+        } else {
+            let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    };
     let dpi = dpi_of(hwnd);
     let mut work = RECT::default();
     let found = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&mut work as *mut RECT).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_ok();
@@ -602,7 +613,8 @@ unsafe fn size_session_window(hwnd: HWND, width: i32, height: i32) {
         work = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
     }
     let (work_w, work_h) = (work.right - work.left, work.bottom - work.top);
-    let bar = status::height(hwnd);
+    // The status bar's room, shown or not yet (or hidden in full screen).
+    let bar = status::room(hwnd);
     let frame = |client_w: i32, client_h: i32| {
         let mut rect = RECT { left: 0, top: 0, right: client_w, bottom: client_h + bar };
         adjust_window_rect(&mut rect, WS_OVERLAPPEDWINDOW, dpi);
@@ -613,7 +625,7 @@ unsafe fn size_session_window(hwnd: HWND, width: i32, height: i32) {
         let (w, h) = frame(g.width as i32, g.height as i32);
         let x = g.x.map_or(work.left + (work_w - w) / 2, |o| o.place(work.left, work_w, w));
         let y = g.y.map_or(work.top + (work_h - h) / 2, |o| o.place(work.top, work_h, h));
-        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        put(x, y, w, h);
         with_session(|ui| ui.placed = true);
         update_session_scroll(hwnd);
         return;
@@ -629,7 +641,7 @@ unsafe fn size_session_window(hwnd: HWND, width: i32, height: i32) {
     }
     let (w, h) = (w.min(work_w), h.min(work_h));
     let (x, y) = (work.left + (work_w - w) / 2, work.top + (work_h - h) / 2);
-    let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    put(x, y, w, h);
     update_session_scroll(hwnd);
 }
 
@@ -676,11 +688,14 @@ unsafe fn start_session(mut config: Config, saved_id: Option<String>) {
     });
     set_icons(hwnd);
     SCALE_TO_WINDOW.store(config.scale, Ordering::Relaxed);
+    SMOOTH.store(config.smooth, Ordering::Relaxed);
     let menu = GetSystemMenu(hwnd, false);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, FULLSCREEN_COMMAND, w!("&Full screen\tCtrl+Alt+Break"));
     let checked = if config.scale { MF_CHECKED } else { MF_UNCHECKED };
     let _ = AppendMenuW(menu, MF_STRING | checked, SCALE_COMMAND, w!("&Scale to window"));
+    let checked = if config.smooth { MF_CHECKED } else { MF_UNCHECKED };
+    let _ = AppendMenuW(menu, MF_STRING | checked, SMOOTH_COMMAND, w!("Smoot&h scaling"));
     let _ = AppendMenuW(menu, MF_STRING, COMBOS_COMMAND, w!("Send &key combinations to remote\tCtrl+Alt+Home"));
     let _ = AppendMenuW(menu, MF_STRING, CAD_COMMAND, w!("Send Ctrl+Alt+&Del\tCtrl+Alt+End"));
     status::create(hwnd);
@@ -731,6 +746,9 @@ struct Fit {
 /// "Scale to window" on the session window's menu: on, the session is scaled to the
 /// window, keeping its aspect ratio; off, it is shown at 1:1 with scroll bars.
 static SCALE_TO_WINDOW: AtomicBool = AtomicBool::new(true);
+/// "Smooth scaling": scaled up bilinearly by vintrdp (`frontend::smooth_scale`),
+/// not by GDI, which can only repeat pixels when it scales up.
+static SMOOTH: AtomicBool = AtomicBool::new(false);
 
 /// With "Scale to window" the session fills the window or the screen either way, keeping
 /// its shape; a session the size of the screen is 1:1 anyway.
@@ -811,6 +829,14 @@ const SCALE_COMMAND: usize = 0x20;
 /// "Send key combinations to remote" (see `combos`) and "Send Ctrl+Alt+Del".
 const COMBOS_COMMAND: usize = 0x30;
 const CAD_COMMAND: usize = 0x40;
+const SMOOTH_COMMAND: usize = 0x50;
+
+/// "Smooth scaling" on or off, from the menu or the status bar.
+unsafe fn toggle_smooth(hwnd: HWND) {
+    SMOOTH.fetch_xor(true, Ordering::Relaxed);
+    sync_toggles(hwnd);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
 
 /// "Scale to window" on or off, from the menu or the status bar.
 unsafe fn toggle_scale(hwnd: HWND) {
@@ -831,7 +857,7 @@ unsafe fn toggle_combos(hwnd: HWND) {
 /// The menu's ticks and the status bar's boxes, as the settings are.
 unsafe fn sync_toggles(hwnd: HWND) {
     let menu = GetSystemMenu(hwnd, false);
-    for (item, on) in [(SCALE_COMMAND, SCALE_TO_WINDOW.load(Ordering::Relaxed)), (COMBOS_COMMAND, combos::on())] {
+    for (item, on) in [(SCALE_COMMAND, SCALE_TO_WINDOW.load(Ordering::Relaxed)), (SMOOTH_COMMAND, SMOOTH.load(Ordering::Relaxed)), (COMBOS_COMMAND, combos::on())] {
         let _ = CheckMenuItem(menu, item as u32, (MF_BYCOMMAND | if on { MF_CHECKED } else { MF_UNCHECKED }).0);
     }
     status::sync();
@@ -902,6 +928,10 @@ unsafe fn set_fullscreen(hwnd: HWND, on: bool) {
     };
     SetWindowLongPtrW(hwnd, GWL_STYLE, (style | WS_VISIBLE | bars).0 as _);
     status::show(hwnd, !on);
+    if !on {
+        // A window started in full screen never had a title bar to show them in.
+        set_icons(hwnd);
+    }
     let flags = SWP_FRAMECHANGED | SWP_SHOWWINDOW;
     let _ = SetWindowPos(hwnd, Some(after), rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, flags);
     update_session_scroll(hwnd);
@@ -1075,6 +1105,11 @@ unsafe fn session_scrolled(hwnd: HWND, bar: SCROLLBAR_CONSTANTS, wparam: WPARAM)
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
+thread_local! {
+    /// The session scaled up smoothly, kept between paints.
+    static SMOOTHED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
 unsafe fn paint_session(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -1120,6 +1155,19 @@ unsafe fn paint_session(hwnd: HWND) {
                 let _ = SetBrushOrgEx(hdc, 0, 0, None);
             } else {
                 SetStretchBltMode(hdc, COLORONCOLOR);
+            }
+            // Smooth scaling: larger, in vintrdp's own bilinear scale, then 1:1.
+            let bigger = dw > w as i32 && dh > h as i32;
+            if bigger && SMOOTH.load(Ordering::Relaxed) {
+                SMOOTHED.with(|buf| {
+                    let mut buf = buf.borrow_mut();
+                    crate::frontend::smooth_scale(px, w, h, dw as usize, dh as usize, &mut buf);
+                    let mut big = info;
+                    big.bmiHeader.biWidth = dw;
+                    big.bmiHeader.biHeight = -dh;
+                    StretchDIBits(hdc, dest.left, dest.top, dw, dh, 0, 0, dw, dh, Some(buf.as_ptr().cast()), &big, DIB_RGB_COLORS, SRCCOPY);
+                });
+                return;
             }
             // 0x00RRGGBB in a little-endian u32 is exactly a 32-bit BI_RGB DIB.
             StretchDIBits(hdc, dest.left, dest.top, dw, dh, 0, 0, w as i32, h as i32, Some(px.as_ptr().cast()), &info, DIB_RGB_COLORS, SRCCOPY);
@@ -1319,6 +1367,10 @@ unsafe extern "system" fn session_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             toggle_combos(hwnd);
             return LRESULT(0);
         }
+        WM_SYSCOMMAND if wparam.0 & 0xfff0 == SMOOTH_COMMAND => {
+            toggle_smooth(hwnd);
+            return LRESULT(0);
+        }
         WM_SYSCOMMAND if wparam.0 & 0xfff0 == CAD_COMMAND => {
             send_ctrl_alt_del();
             return LRESULT(0);
@@ -1344,9 +1396,21 @@ unsafe extern "system" fn session_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 }
                 return LRESULT(0);
             }
+            // Combinations staying here: Alt+Space opens this window's menu and
+            // Alt+F4 closes it, as in any window. The server first hears that
+            // the keys it has down (Alt) were let go, so none stays stuck there.
+            let vk = VIRTUAL_KEY(wparam.0 as u16);
+            if msg == WM_SYSKEYDOWN && (vk == VK_SPACE || vk == VK_F4) && !combos::to_remote() {
+                let held = with_session(|ui| std::mem::take(&mut ui.held)).unwrap_or_default();
+                if let Some(s) = current_session() {
+                    for (code, ext) in held {
+                        s.key(code, ext, false);
+                    }
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             // Ctrl+Alt+Home: key combinations to the remote or not; Ctrl+Alt+End:
             // Ctrl+Alt+Del, which no program can catch. Neither goes to the server.
-            let vk = VIRTUAL_KEY(wparam.0 as u16);
             if (vk == VK_HOME || vk == VK_END) && held(VK_CONTROL) && held(VK_MENU) {
                 if down && vk == VK_HOME {
                     toggle_combos(hwnd);
@@ -1555,7 +1619,7 @@ static MGR_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 const LOGICAL_W: i32 = 820;
 // One row taller than the form needed before Encryption had a line of its own.
-const LOGICAL_H: i32 = 654;
+const LOGICAL_H: i32 = 688;
 const LEFT_W: i32 = 440;
 const TILE_W: i32 = 132;
 const TILE_H: i32 = 112;
@@ -1609,6 +1673,7 @@ struct Controls {
     fallback: HWND,
     encryption: HWND,
     scale: HWND,
+    smooth: HWND,
     folder_label: HWND,
     printer: HWND,
     printer_label: HWND,
@@ -1780,9 +1845,9 @@ unsafe fn show_manager() {
     // X11 has no logon: its options take those rows.
     let x11_labels = [label("Display", 2), label("Visual", 3), label("Allow hosts", 4), label("Font path", 5)];
     label("Options", 11);
-    let folder_label = label("Folder", 13);
-    let printer_label = label("Printer", 14);
-    let ports_label = label("Ports", 15);
+    let folder_label = label("Folder", 14);
+    let printer_label = label("Printer", 15);
+    let ports_label = label("Ports", 16);
     let name = child(w!("EDIT"), "", edit_style, edge, 0, fx, row(0), fw, 24);
     let computer = child(w!("EDIT"), "", edit_style, edge, 0, fx, row(1), fw - 86, 24);
     child(w!("BUTTON"), "Detect", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), plain, ID_DETECT, fx + fw - 80, row(1), 80, 26);
@@ -1818,15 +1883,16 @@ unsafe fn show_manager() {
     let encryption = child(w!("BUTTON"), "Encryption", check, plain, 0, fx, row(12), 100, 22);
     // X11 has no Encryption, so its PRIMARY option takes that place.
     let x11_primary = child(w!("BUTTON"), "Share PRIMARY too", check, plain, 0, fx, row(12), 146, 22);
-    // Clear of both: every kind of server has a window to scale.
-    let scale = child(w!("BUTTON"), "Scale to window", check, plain, 0, fx + 150, row(12), 104, 22);
-    let share = child(w!("EDIT"), "", edit_style, edge, 0, fx, row(13), fw - 86, 24);
-    let choose = child(w!("BUTTON"), "Choose\u{2026}", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), plain, ID_FOLDER, fx + fw - 80, row(13), 80, 26);
-    let printer = child(w!("COMBOBOX"), "", WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), plain, 0, fx, row(14), fw, 200);
-    let ports = child(w!("EDIT"), "", edit_style, edge, 0, fx, row(15), fw, 24);
-    let licence_status = child(w!("STATIC"), "None", WINDOW_STYLE(0), plain, 0, fx, row(16) + 4, 54, 20);
-    child(w!("BUTTON"), "Choose\u{2026}", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), plain, ID_LICENCE_CHOOSE, fx + 58, row(16), 82, 26);
-    child(w!("BUTTON"), "Use Global", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), plain, ID_LICENCE_GLOBAL, fx + 144, row(16), 106, 26);
+    // A line of their own: every kind of server has a window to scale.
+    let scale = child(w!("BUTTON"), "Scale to window", check, plain, 0, fx, row(13), 112, 22);
+    let smooth = child(w!("BUTTON"), "Smooth scaling", check, plain, 0, fx + 120, row(13), 112, 22);
+    let share = child(w!("EDIT"), "", edit_style, edge, 0, fx, row(14), fw - 86, 24);
+    let choose = child(w!("BUTTON"), "Choose\u{2026}", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), plain, ID_FOLDER, fx + fw - 80, row(14), 80, 26);
+    let printer = child(w!("COMBOBOX"), "", WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32), plain, 0, fx, row(15), fw, 200);
+    let ports = child(w!("EDIT"), "", edit_style, edge, 0, fx, row(16), fw, 24);
+    let licence_status = child(w!("STATIC"), "None", WINDOW_STYLE(0), plain, 0, fx, row(17) + 4, 54, 20);
+    child(w!("BUTTON"), "Choose\u{2026}", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), plain, ID_LICENCE_CHOOSE, fx + 58, row(17), 82, 26);
+    child(w!("BUTTON"), "Use Global", WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), plain, ID_LICENCE_GLOBAL, fx + 144, row(17), 106, 26);
 
     let button_y = LOGICAL_H - 46;
     let push = WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32);
@@ -1871,7 +1937,7 @@ unsafe fn show_manager() {
 
     let c = Controls {
         tiles, name, computer_label, computer, logon_labels, user, password, save_password, domain, slider, width, height, size_label: size_text, depth, server, picture, share, choose, clipboard, sound,
-        fallback, encryption, scale, folder_label, printer, printer_label, ports, ports_label, licence_status, x11_labels, x11_display, x11_visual, x11_primary, x11_allow, x11_font_path,
+        fallback, encryption, scale, smooth, folder_label, printer, printer_label, ports, ports_label, licence_status, x11_labels, x11_display, x11_visual, x11_primary, x11_allow, x11_font_path,
     };
     MANAGER.with(|m| {
         *m.borrow_mut() = Some(Manager {
@@ -2258,6 +2324,7 @@ fn load_form(form: &Form) {
         send(c.fallback, BM_SETCHECK, form.fallback_rdp4 as usize, 0);
         send(c.encryption, BM_SETCHECK, form.encryption as usize, 0);
         send(c.scale, BM_SETCHECK, form.scale as usize, 0);
+        send(c.smooth, BM_SETCHECK, form.smooth as usize, 0);
         let picture = match form.picture {
             Picture::Screen => 0,
             Picture::Monitor => form.color % MONITORS.len() + 1,
@@ -2318,7 +2385,7 @@ unsafe fn apply_server() {
 unsafe fn place_children() {
     let Some((hwnd, children)) = with_mgr(|m| (m.hwnd, m.layout.clone())) else { return };
     let dpi = dpi_of(hwnd);
-    const ROWS: usize = 17;
+    const ROWS: usize = 18;
     let row_of = |y: i32| ((y - 20).max(0) / 34) as usize;
     let in_form = |x: i32, y: i32| x >= LEFT_W + 30 && y < LOGICAL_H - 46 && row_of(y) < ROWS;
     let visible = |c: HWND| GetWindowLongPtrW(c, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
@@ -2385,6 +2452,7 @@ fn read_form() -> Form {
             fallback_rdp4: send(c.fallback, BM_GETCHECK, 0, 0) != 0,
             encryption: send(c.encryption, BM_GETCHECK, 0, 0) != 0,
             scale: send(c.scale, BM_GETCHECK, 0, 0) != 0,
+            smooth: send(c.smooth, BM_GETCHECK, 0, 0) != 0,
             save_password: send(c.save_password, BM_GETCHECK, 0, 0) != 0,
             picture: if picture <= 0 { Picture::Screen } else { Picture::Monitor },
             color: if picture > 0 { picture as usize - 1 } else { color },

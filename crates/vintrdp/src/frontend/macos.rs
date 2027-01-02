@@ -120,6 +120,7 @@ fn start_session(mtm: MainThreadMarker, config: Config, saved_id: Option<String>
     view.ivars().title.replace(title.strip_suffix(" - vintrdp").unwrap_or(&title).to_string());
     view.ivars().server.replace(config.server.to_ascii_lowercase());
     view.ivars().scale.set(config.scale);
+    view.ivars().smooth.set(config.smooth);
     view.ivars().geometry.set(config.window);
     let window = make_window(mtm, &view, &config);
     SESSIONS.with(|s| s.borrow_mut().push(SessionWindow { id, window, view: view.clone() }));
@@ -170,7 +171,8 @@ fn session_connected(window: &NSWindow, view: &RdpView) {
 /// `-G`: the window's content size, and its place on its screen's visible part
 /// (less the menu bar and Dock), counted from the top left as X11 has it.
 fn place_window(window: &NSWindow, g: vintrdp_core::WindowGeometry) {
-    window.setContentSize(NSSize::new(g.width as f64, g.height as f64));
+    // The size is the session's: the status bar goes under it.
+    window.setContentSize(NSSize::new(g.width as f64, g.height as f64 + STATUS_H));
     let frame = window.frame();
     let Some(visible) = window.screen().or_else(|| NSScreen::mainScreen(MainThreadMarker::from(window))).map(|s| s.visibleFrame()) else { return };
     let (fw, fh) = (frame.size.width as i32, frame.size.height as i32);
@@ -393,6 +395,9 @@ struct ViewIvars {
     ended: Cell<bool>,
     /// Scale the session to the window (`-S`, "Scale to window"); else 1:1.
     scale: Cell<bool>,
+    /// "Smooth scaling": scaled up with interpolation, not pixel by pixel.
+    smooth: Cell<bool>,
+    smooth_box: OnceCell<Retained<NSButton>>,
     /// `-G`: the window's size and place, instead of the session's size.
     geometry: Cell<Option<vintrdp_core::WindowGeometry>>,
     /// "Send key combinations to remote": ⌘Tab, ⌘Space and the like go to the
@@ -523,6 +528,14 @@ define_class!(
             self.refocus();
         }
 
+        /// Session ▸ Smooth Scaling, the status bar.
+        #[unsafe(method(toggleSmooth:))]
+        fn toggle_smooth(&self, _sender: Option<&AnyObject>) {
+            self.ivars().smooth.set(!self.ivars().smooth.get());
+            self.setNeedsDisplay(true);
+            self.toggles_changed();
+        }
+
         /// Session ▸ Scale to Window, the status bar.
         #[unsafe(method(toggleScale:))]
         fn toggle_scale(&self, _sender: Option<&AnyObject>) {
@@ -537,6 +550,7 @@ define_class!(
             match item.action() {
                 Some(a) if a == sel!(toggleCombos:) => item.setState(state(self.ivars().combos.get())),
                 Some(a) if a == sel!(toggleScale:) => item.setState(state(self.ivars().scale.get())),
+                Some(a) if a == sel!(toggleSmooth:) => item.setState(state(self.ivars().smooth.get())),
                 _ => {}
             }
             true
@@ -693,6 +707,9 @@ impl RdpView {
         if let Some(b) = self.ivars().scale_box.get() {
             b.setState(state(self.ivars().scale.get()));
         }
+        if let Some(b) = self.ivars().smooth_box.get() {
+            b.setState(state(self.ivars().smooth.get()));
+        }
         if let Some(w) = self.window() {
             self.show_title(&w);
         }
@@ -838,7 +855,12 @@ impl RdpView {
         });
         if let Some(Some((w, h, image))) = made {
             let (dest, scale) = self.fit(w, h);
-            let quality = if scale >= 1.0 { CGInterpolationQuality::None } else { CGInterpolationQuality::Default };
+            // Scaled up: pixel by pixel, or smoothly if asked. Down: always smoothly.
+            let quality = match (scale >= 1.0, self.ivars().smooth.get()) {
+                (true, false) => CGInterpolationQuality::None,
+                (true, true) => CGInterpolationQuality::High,
+                (false, _) => CGInterpolationQuality::Default,
+            };
             CGContext::set_interpolation_quality(Some(&cg), quality);
             CGContext::draw_image(Some(&cg), dest, Some(&image));
         }
@@ -1121,11 +1143,12 @@ const STATUS_H: f64 = 30.0;
 fn status_bar(mtm: MainThreadMarker, view: &RdpView) -> Retained<NSView> {
     // SAFETY: the view lives as long as the window and implements these actions;
     // toggleFullScreen: has a nil target, which reaches the window.
-    let (cad, combos, scale, full) = unsafe {
+    let (cad, combos, scale, smooth, full) = unsafe {
         (
             NSButton::buttonWithTitle_target_action(&NSString::from_str(crate::frontend::SEND_CAD_LABEL), Some(view), Some(sel!(sendCtrlAltDel:)), mtm),
             NSButton::checkboxWithTitle_target_action(&NSString::from_str(crate::frontend::SEND_COMBOS_LABEL), Some(view), Some(sel!(toggleCombos:)), mtm),
             NSButton::checkboxWithTitle_target_action(ns_string!("Scale to window"), Some(view), Some(sel!(toggleScale:)), mtm),
+            NSButton::checkboxWithTitle_target_action(ns_string!("Smooth"), Some(view), Some(sel!(toggleSmooth:)), mtm),
             NSButton::buttonWithTitle_target_action(ns_string!("Full screen"), None, Some(sel!(toggleFullScreen:)), mtm),
         )
     };
@@ -1133,17 +1156,19 @@ fn status_bar(mtm: MainThreadMarker, view: &RdpView) -> Retained<NSView> {
         b.setControlSize(objc2_app_kit::NSControlSize::Small);
         b.setFont(Some(&objc2_app_kit::NSFont::systemFontOfSize(objc2_app_kit::NSFont::smallSystemFontSize())));
     }
-    for b in [&combos, &scale] {
+    for b in [&combos, &scale, &smooth] {
         b.setControlSize(objc2_app_kit::NSControlSize::Small);
         b.setFont(Some(&objc2_app_kit::NSFont::systemFontOfSize(objc2_app_kit::NSFont::smallSystemFontSize())));
     }
     scale.setState(if view.ivars().scale.get() { NSControlStateValueOn } else { NSControlStateValueOff });
-    let cells: [&NSView; 4] = [&cad, &combos, &scale, &full];
+    smooth.setState(if view.ivars().smooth.get() { NSControlStateValueOn } else { NSControlStateValueOff });
+    let cells: [&NSView; 5] = [&cad, &combos, &scale, &smooth, &full];
     let row = NSStackView::stackViewWithViews(&NSArray::from_slice(&cells), mtm);
     row.setSpacing(12.0);
     row.setEdgeInsets(objc2_foundation::NSEdgeInsets { top: 0.0, left: 8.0, bottom: 0.0, right: 8.0 });
     let _ = view.ivars().combos_box.set(combos);
     let _ = view.ivars().scale_box.set(scale);
+    let _ = view.ivars().smooth_box.set(smooth);
     Retained::into_super(row)
 }
 
@@ -1600,10 +1625,11 @@ fn install_menu(app: &NSApplication, mtm: MainThreadMarker) {
     // ⌃⌥Home and ⌃⌥End, as Ctrl+Alt+Home and Ctrl+Alt+End on Windows and Linux.
     const HOME: char = '\u{f729}';
     const END: char = '\u{f72b}';
-    let items: [(&str, objc2::runtime::Sel, Option<char>); 3] = [
+    let items: [(&str, objc2::runtime::Sel, Option<char>); 4] = [
         ("Send Key Combinations to Remote", sel!(toggleCombos:), Some(HOME)),
         ("Send Ctrl+Alt+Del", sel!(sendCtrlAltDel:), Some(END)),
         ("Scale to Window", sel!(toggleScale:), None),
+        ("Smooth Scaling", sel!(toggleSmooth:), None),
     ];
     for (title, action, key) in items {
         let key = key.map(String::from).unwrap_or_default();
@@ -1689,6 +1715,7 @@ struct Fields {
     fallback: Retained<NSButton>,
     encryption: Retained<NSButton>,
     scale: Retained<NSButton>,
+    smooth: Retained<NSButton>,
     /// "None", then the local printers (launch::printer_choices).
     printer: Retained<NSPopUpButton>,
     ports: Retained<NSTextField>,
@@ -1774,6 +1801,7 @@ impl Fields {
             fallback: checkbox("RDP 4 fallback"),
             encryption: checkbox("Encryption"),
             scale: checkbox("Scale to window"),
+            smooth: checkbox("Smooth scaling"),
             printer: popup(),
             ports: text(),
             x11_display: text(),
@@ -1854,10 +1882,15 @@ impl Fields {
         let size_row = NSStackView::stackViewWithViews(&NSArray::from_slice(&size_cells), mtm);
         size_row.setSpacing(6.0);
 
+        // Scale to window and Smooth scaling, on the line under the size.
+        let scale_cells: [&NSView; 2] = [&f.scale, &f.smooth];
+        let scale_row = NSStackView::stackViewWithViews(&NSArray::from_slice(&scale_cells), mtm);
+        scale_row.setSpacing(8.0);
+
         // Row order: see the ROW_ constants.
         let labels = ["Name", "", "User name", "Password", "", "Domain", "Size", "", "", "Server", "Display", "Visual", "Allow hosts", "Font path", "Colours", "Picture", "Options", "", "Folder", "Printer", "Ports", "License"].map(label);
         let cells: [&NSView; 22] = [
-            &f.name, &computer_row, &f.user, &f.password, &f.save_password, &f.domain, &f.size_slider, &size_row, &f.scale, &f.server,
+            &f.name, &computer_row, &f.user, &f.password, &f.save_password, &f.domain, &f.size_slider, &size_row, &scale_row, &f.server,
             &f.x11_display, &f.x11_visual, &f.x11_allow, &f.x11_font_path,
             &f.depth, &f.picture, &options_row, &options_row2, &share_row, &f.printer, &f.ports, &licence_row,
         ];
@@ -1908,6 +1941,7 @@ impl Fields {
         self.fallback.setState(on(form.fallback_rdp4));
         self.encryption.setState(on(form.encryption));
         self.scale.setState(on(form.scale));
+        self.smooth.setState(on(form.smooth));
         self.x11_primary.setState(on(form.x11_primary));
         self.save_password.setState(if form.save_password { NSControlStateValueOn } else { NSControlStateValueOff });
         self.color.set(form.color);
@@ -1943,6 +1977,7 @@ impl Fields {
             fallback_rdp4: self.fallback.state() == NSControlStateValueOn,
             encryption: self.encryption.state() == NSControlStateValueOn,
             scale: self.scale.state() == NSControlStateValueOn,
+            smooth: self.smooth.state() == NSControlStateValueOn,
             save_password: self.save_password.state() == NSControlStateValueOn,
             picture: if self.picture.indexOfSelectedItem() <= 0 { Picture::Screen } else { Picture::Monitor },
             color: match self.picture.indexOfSelectedItem() {
