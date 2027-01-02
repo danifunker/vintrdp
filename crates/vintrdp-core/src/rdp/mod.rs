@@ -255,9 +255,10 @@ pub(crate) fn run(shared: &Arc<Shared>, rx: Receiver<LoopMsg>) -> Outcome {
 }
 
 /// Wait for frames and wakes until the connection ends.
-/// What `-v` reports every five seconds: how fast the server's frames come,
-/// how busy decoding them keeps this side, and how long they wait for it
-/// (frames queue up when decoding falls behind, and the screen lags by that).
+/// What `-v` reports every five seconds: how fast the server's messages come
+/// (PDUs: one change to the screen is often many), how busy decoding them
+/// keeps this side, and how long they wait for it (they queue up when
+/// decoding falls behind, and the screen lags by that).
 struct Stats {
     since: Instant,
     frames: u32,
@@ -284,7 +285,7 @@ impl Stats {
         }
         let n = self.frames.max(1) as f64;
         eprintln!(
-            "vintrdp: RDP: {:.0} frames/s, {:.0} KB/s, decoding {:.0}% of the time; frames waited {:.0} ms on average, {:.0} ms at most",
+            "vintrdp: RDP: {:.0} messages/s, {:.0} KB/s, decoding {:.0}% of the time; messages waited {:.0} ms on average, {:.0} ms at most",
             self.frames as f64 / secs,
             self.bytes as f64 / 1024.0 / secs,
             self.busy.as_secs_f64() / secs * 100.0,

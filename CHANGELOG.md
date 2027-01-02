@@ -4,6 +4,17 @@ What's new in each release of vintrdp. Every push to `main` publishes a build
 as the latest release (`1.0.<run>`); its page on GitHub also lists the commits
 since the one before. Releases before 1.0.34 are described only there.
 
+## Unreleased
+
+- The screen's updates reach the window at most 30 times a second (`-F FPS`,
+  `-F 0` for no limit), for every protocol and front end: a busy server
+  changed the screen hundreds of times a second, and the window drew each
+  one, which no display shows and which costs power. The last change is
+  always shown.
+- `-v`: RDP counts messages (PDUs), not "frames", since one change to the
+  screen is often many; and every session reports how often the screen
+  changed and how often the window was told.
+
 ## 1.0.39 (2 January 2027)
 
 - Windows: the window is drawn from a copy of the screen, so the session

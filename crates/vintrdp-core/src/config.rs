@@ -83,6 +83,10 @@ pub struct Config {
     /// black bars where the window's shape differs; off shows it pixel for
     /// pixel. On by default.
     pub scale: bool,
+    /// The screen's updates shown at most this many times a second (`-F`; 0
+    /// for no limit). A busy server changes it far more often than a display
+    /// shows, and drawing the rest only costs power.
+    pub fps: u32,
     /// Scale up smoothly (bilinear), not pixel by pixel (`-S smooth`): softer,
     /// and on Windows done by vintrdp itself, which costs some speed.
     pub smooth: bool,
@@ -197,6 +201,7 @@ impl Default for Config {
             height: 768,
             fullscreen: false,
             scale: true,
+            fps: 30,
             smooth: false,
             window: None,
             depth: 16,
@@ -254,6 +259,8 @@ Usage: vintrdp [options] server[:port] | rdp://server[:port]
   -S on|off|smooth    scale the session to the window (default on);
                       smooth: scaled up smoothly, not pixel by pixel
   -G WxH[+X+Y]   window size and place; -X, -Y count from the right, bottom
+  -F FPS         show the screen's changes at most FPS times a second
+                 (default 30; 0 for no limit)
   -4 / -5        force RDP 4 / RDP 5 (default: RDP 5, falling back to RDP 4)
   -k LAYOUT      keyboard layout id, e.g. 0x409
   -T NAME        connection name         -0          attach to console session
@@ -306,7 +313,7 @@ impl Config {
             let mut chars = flag.chars();
             let opt = chars.next().unwrap();
             let inline: String = chars.collect();
-            let takes_value = "udscpngakTxrVwLSG".contains(opt);
+            let takes_value = "udscpngakTxrVwLSGF".contains(opt);
             let value = if takes_value {
                 if !inline.is_empty() {
                     inline
@@ -336,6 +343,9 @@ impl Config {
                     }
                 }
                 'G' => c.window = Some(WindowGeometry::parse(&value)?),
+                'F' => {
+                    c.fps = value.parse().ok().filter(|&f: &u32| f == 0 || (1..=1000).contains(&f)).ok_or_else(|| format!("-F takes updates a second, 1 to 1000, or 0 for no limit; not {value}"))?;
+                }
                 'a' => {
                     depth_given = true;
                     c.depth = value.parse().map_err(|_| format!("bad colour depth {value}"))?;
@@ -928,6 +938,10 @@ mod tests {
         let smooth = Config::from_args(["-S", "smooth", "h"]).unwrap();
         assert!(smooth.scale && smooth.smooth);
         assert!(!Config::from_args(["h"]).unwrap().smooth);
+        assert_eq!(Config::from_args(["h"]).unwrap().fps, 30);
+        assert_eq!(Config::from_args(["-F", "60", "h"]).unwrap().fps, 60);
+        assert_eq!(Config::from_args(["-F0", "h"]).unwrap().fps, 0);
+        assert!(Config::from_args(["-F", "fast", "h"]).is_err());
         let g = |s: &str| WindowGeometry::parse(s);
         assert_eq!(g("800x600").unwrap(), WindowGeometry { width: 800, height: 600, x: None, y: None });
         assert_eq!(g("800x600+10+20").unwrap().x, Some(Offset::Start(10)));

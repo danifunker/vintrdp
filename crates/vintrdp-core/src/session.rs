@@ -217,6 +217,8 @@ impl Session {
     /// Connect using `config` on a new thread.
     pub fn start(config: Config, frontend: Arc<dyn Frontend>) -> Result<Session, String> {
         let (tx, rx) = mpsc::channel();
+        // The screen's updates at most -F times a second (see pace.rs).
+        let frontend = crate::pace::Paced::new(frontend, config.fps, config.verbose);
         let shared = Arc::new(Shared {
             frontend,
             config,

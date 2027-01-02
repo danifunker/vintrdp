@@ -223,6 +223,10 @@ printers, ports and sound) under Terminal Services Configuration → Connections
 
 ### The session window
 
+- The screen is redrawn at most 30 times a second: a busy server changes it
+  far more often than that, and drawing what no display shows only costs
+  power. The last change is always shown. `-F 60` allows 60, `-F 0` lifts the
+  limit.
 - In a window, a status bar under the session has **Send Ctrl+Alt+Del**,
   **Send key combinations to remote**, **Scale to window**, **Smooth** and
   **Full screen**. It goes away in full screen.
@@ -583,10 +587,12 @@ These environment variables make vintrdp log what it's doing:
 | `VINTRDP_DUMP=FILE.ppm` | saves the screen after every update |
 
 `vintrdp -v` turns on detailed logging. Every five seconds it also reports
-how the session is keeping up: for RDP, the server's frames a second, the
-bandwidth, how busy decoding is and how long frames wait for it (the screen
-lags by that); for VNC, updates a second and the wait for each; and on
-Windows how often and how fast the window is drawn.
+how the session is keeping up: for RDP, the server's messages a second (one
+change to the screen is often many), the bandwidth, how busy decoding is and
+how long messages wait for it (the screen lags by that); for VNC, updates a
+second and the wait for each; for every protocol, how often the screen
+changed and how often the window was told (see `-F`); and on Windows how
+often and how fast the window is drawn.
 
 ## Known limitations
 

@@ -26,6 +26,7 @@ mod error;
 mod graphics;
 mod locks;
 mod net;
+mod pace;
 pub mod printing;
 mod rdp;
 pub mod scancode;
