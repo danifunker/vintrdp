@@ -4,7 +4,7 @@ What's new in each release of vintrdp. Every push to `main` publishes a build
 as the latest release (`1.0.<run>`); its page on GitHub also lists the commits
 since the one before. Releases before 1.0.34 are described only there.
 
-## Unreleased
+## 1.0.38 (1 January 2027)
 
 - **Smooth scaling** (off by default): scaled up, the session blends between
   pixels instead of repeating them. In the connection's settings, the window's
